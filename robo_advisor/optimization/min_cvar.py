@@ -121,6 +121,12 @@ class MinCVaROptimizer(BaseOptimizer):
         # CVaR = zeta + (1/(1-alpha)) * mean(max(-r - zeta, 0))
         cvar = zeta + (beta / n_scenarios) * cp.sum(u)
 
+        # Trading cost, per year. In the objective it is put on the same
+        # footing as daily CVaR with the square-root-of-time rule, the one
+        # used to annualize volatility: a trade must cut annualized tail risk
+        # by more than it costs.
+        trading_cost = self._trading_cost(problem, w)
+
         cvxpy_constraints = [
             # CVaR linearization: u >= -portfolio_return - zeta
             u >= -portfolio_returns - zeta,
@@ -133,7 +139,8 @@ class MinCVaROptimizer(BaseOptimizer):
         # Minimum expected return constraint (annualized)
         if self.min_expected_return > 0:
             cvxpy_constraints.append(
-                w @ problem.expected_returns >= self.min_expected_return
+                w @ problem.expected_returns - trading_cost
+                >= self.min_expected_return
             )
 
         # Asset class constraints
@@ -142,7 +149,8 @@ class MinCVaROptimizer(BaseOptimizer):
             cvxpy_constraints.append(class_weights >= problem.class_lower)
             cvxpy_constraints.append(class_weights <= problem.class_upper)
 
-        cvxpy_problem = cp.Problem(cp.Minimize(cvar), cvxpy_constraints)
+        objective = cvar + trading_cost / np.sqrt(self.trading_days_per_year)
+        cvxpy_problem = cp.Problem(cp.Minimize(objective), cvxpy_constraints)
 
         solver_errors = []
         for solver, solver_opts in [

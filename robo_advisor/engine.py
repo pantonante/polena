@@ -18,7 +18,11 @@ from robo_advisor.data.history import select_estimation_window
 from robo_advisor.models.constraints import AllocationConstraints
 from robo_advisor.models.etf_universe import ETF, ETFUniverse
 from robo_advisor.models.portfolio import Portfolio
-from robo_advisor.optimization.base import BaseOptimizer, OptimizationResult
+from robo_advisor.optimization.base import (
+    BaseOptimizer,
+    OptimizationResult,
+    TradingFrictions,
+)
 from robo_advisor.optimization.mean_variance import MeanVarianceOptimizer
 from robo_advisor.optimization.min_cvar import MinCVaROptimizer
 from robo_advisor.optimization.risk_parity import RiskParityOptimizer
@@ -47,6 +51,8 @@ class RebalancingResult:
         estimation_end: Last date of the return history used.
         estimation_days: Number of daily observations used.
         excluded_tickers: Tickers left out of the optimization, with the reason.
+        realized_gains: Net capital gains realized by the proposed sales.
+        estimated_tax: Tax on those gains at the configured rate.
     """
 
     current_weights: dict[str, float]
@@ -69,6 +75,8 @@ class RebalancingResult:
     estimation_end: str | None = None
     estimation_days: int = 0
     excluded_tickers: dict[str, str] = field(default_factory=dict)
+    realized_gains: float = 0.0
+    estimated_tax: float = 0.0
 
 
 class RebalancingEngine:
@@ -98,6 +106,9 @@ class RebalancingEngine:
         prior_sharpe: float = 0.3,
         prior_years: float = 10.0,
         max_correlation: float = 0.95,
+        tax_rate: float = 0.0,
+        cost_horizon_years: float = 1.0,
+        sell_outside_universe: bool = False,
     ) -> None:
         """Initialize RebalancingEngine.
 
@@ -117,6 +128,12 @@ class RebalancingEngine:
             prior_years: Years of data the return prior is worth.
             max_correlation: ETFs correlated above this with a preferred ETF
                 are treated as duplicates and left out (1.0 disables this).
+            tax_rate: Tax rate on realized capital gains. Selling a holding
+                with a gain is treated as costing this share of the gain.
+            cost_horizon_years: Years over which a one-off trading cost is
+                spread when weighed against annual expected return.
+            sell_outside_universe: Sell holdings that are not in the ETF
+                universe instead of keeping them as candidates.
         """
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
@@ -124,6 +141,9 @@ class RebalancingEngine:
         self.cvar_confidence = cvar_confidence
         self.min_history_days = min_history_days
         self.max_correlation = max_correlation
+        self.tax_rate = tax_rate
+        self.cost_horizon_years = cost_horizon_years
+        self.sell_outside_universe = sell_outside_universe
         self.estimator_params = {
             "return_estimator": return_estimator,
             "shrink_covariance": shrink_covariance,
@@ -212,6 +232,41 @@ class RebalancingEngine:
 
         return sorted(tickers, key=sort_key)
 
+    def _trading_frictions(
+        self,
+        portfolio: Portfolio,
+        current_weights: dict[str, float],
+        current_prices: dict[str, float],
+        locked_weights: dict[str, float],
+        investable: float,
+    ) -> TradingFrictions:
+        """Describe the current portfolio and what trading away from it costs.
+
+        Buying or selling costs the spread. Selling a holding that has gained
+        also costs the tax on the gain, as a fraction of the amount sold.
+        Weights are expressed as shares of the part of the portfolio the
+        optimizer may trade.
+        """
+        spread = self.cost_model.spread_bps / 10000
+        sell_cost: dict[str, float] = {}
+        for holding in portfolio.holdings:
+            price = current_prices.get(holding.ticker, 0.0)
+            gain_fraction = (
+                max(0.0, 1.0 - holding.cost_basis_per_share / price) if price > 0 else 0.0
+            )
+            sell_cost[holding.ticker] = spread + self.tax_rate * gain_fraction
+
+        return TradingFrictions(
+            current_weights={
+                t: w / investable
+                for t, w in current_weights.items()
+                if t != "_CASH" and t not in locked_weights
+            },
+            sell_cost=sell_cost,
+            default_cost=spread,
+            horizon_years=self.cost_horizon_years,
+        )
+
     def calculate_drift(
         self,
         current_allocation: dict[str, float],
@@ -298,6 +353,15 @@ class RebalancingEngine:
         volumes = {e.ticker: e.avg_daily_volume for e in known_etfs.etfs}
         self.cost_model.set_volumes(volumes)
 
+        # Current holdings stay candidates for the new portfolio even when
+        # they are not in the universe, so they are sold only if that is
+        # worth its cost rather than by default.
+        if self.sell_outside_universe:
+            candidates = list(universe_tickers)
+        else:
+            candidates = universe_tickers + outside_universe
+        not_candidates = [t for t in outside_universe if t not in candidates]
+
         # Fetch historical returns
         print("Fetching historical data...")
         raw_returns = self.data_fetcher.get_returns(
@@ -308,7 +372,7 @@ class RebalancingEngine:
         # youngest one shorten the window for all the others.
         benchmark_ticker = self.data_fetcher.benchmark_ticker
         window = select_estimation_window(
-            raw_returns.drop(columns=outside_universe, errors="ignore"),
+            raw_returns.drop(columns=not_candidates, errors="ignore"),
             min_history_days=self.min_history_days,
             always_keep=[benchmark_ticker],
         )
@@ -319,20 +383,23 @@ class RebalancingEngine:
         for ticker, reason in excluded_tickers.items():
             print(f"Warning: excluding {ticker} from optimization ({reason})")
 
-        optimizable_tickers = [t for t in universe_tickers if t in returns.columns]
+        optimizable_tickers = [t for t in candidates if t in returns.columns]
         if not optimizable_tickers or window.n_days < 2:
             raise ValueError(
                 "No ETF in the universe has enough price history to optimize. "
                 "Lower --min-history-days or check the tickers."
             )
 
-        # Keep one ETF from each group of near-duplicates.
+        # Keep one ETF from each group of near-duplicates. Holdings are never
+        # dropped this way: consolidating them is the optimizer's decision.
+        held = {t for t in portfolio_tickers if current_weights.get(t, 0.0) > 0}
         redundant = find_redundant_tickers(
             returns[optimizable_tickers],
             max_correlation=self.max_correlation,
             priority=self._ticker_preference(
-                optimizable_tickers, constraints, current_weights, etf_universe
+                optimizable_tickers, constraints, current_weights, known_etfs
             ),
+            protected=held | constraints.required_tickers,
         )
         for ticker, (kept, correlation) in redundant.items():
             excluded_tickers[ticker] = (
@@ -346,15 +413,34 @@ class RebalancingEngine:
             f"for {len(optimizable_tickers)} ETFs"
         )
 
+        # A holding that cannot be optimized (too little history) is left
+        # untouched rather than sold; the rest of the portfolio is optimized
+        # around it.
+        locked_weights = {
+            t: current_weights[t]
+            for t in sorted(held)
+            if t in candidates and t not in optimizable_tickers
+        }
+        for ticker in locked_weights:
+            reason = excluded_tickers.get(ticker, "cannot be optimized")
+            excluded_tickers[ticker] = f"{reason}; current position kept as is"
+            print(f"Warning: keeping {ticker} unchanged ({reason})")
+        investable = 1.0 - sum(locked_weights.values())
+        if investable <= 1e-6:
+            raise ValueError(
+                "Every holding lacks the history needed to optimize and there "
+                "is no cash to invest. Lower --min-history-days."
+            )
+
         # Get benchmark returns
         benchmark_returns = (
             returns[benchmark_ticker] if benchmark_ticker in returns.columns else None
         )
 
-        # Returns for measuring portfolios: the estimation window plus the
-        # holdings that are not candidates for the optimization.
+        # Returns for measuring portfolios: the estimation window plus any
+        # holding that is not part of it.
         metric_returns = returns.copy()
-        for ticker in outside_universe:
+        for ticker in sorted(held - set(returns.columns)):
             if ticker in raw_returns.columns:
                 history = raw_returns[ticker].reindex(returns.index)
             else:
@@ -384,6 +470,9 @@ class RebalancingEngine:
             returns[optimizable_tickers],
             constraints,
             ticker_to_ac,
+            frictions=self._trading_frictions(
+                portfolio, current_weights, current_prices, locked_weights, investable
+            ),
         )
 
         optimization_failed = not optimization_result.success
@@ -396,7 +485,11 @@ class RebalancingEngine:
                 t: w for t, w in current_weights.items() if t != "_CASH" and w > 0
             }
         else:
-            target_weights = optimization_result.weights
+            # The optimizer allocated the part of the portfolio it may trade.
+            target_weights = {
+                t: w * investable for t, w in optimization_result.weights.items()
+            }
+            target_weights.update(locked_weights)
 
         # Calculate target allocation by asset class
         target_allocation: dict[str, float] = {}
@@ -445,6 +538,16 @@ class RebalancingEngine:
         # Calculate costs
         trade_costs, total_cost = self.cost_model.calculate_total_costs(trades)
 
+        # Gains realized by the proposed sales, and the tax they would incur
+        realized_gains = 0.0
+        for trade in trades:
+            holding = portfolio.get_holding(trade.ticker)
+            if trade.is_sell and holding is not None:
+                realized_gains += abs(trade.shares) * (
+                    trade.price - holding.cost_basis_per_share
+                )
+        estimated_tax = self.tax_rate * max(0.0, realized_gains)
+
         # Calculate expense ratios
         current_expense_ratio = known_etfs.weighted_expense_ratio(current_weights)
         projected_expense_ratio = known_etfs.weighted_expense_ratio(target_weights)
@@ -470,6 +573,8 @@ class RebalancingEngine:
             estimation_end=f"{window.end:%Y-%m-%d}",
             estimation_days=window.n_days,
             excluded_tickers=excluded_tickers,
+            realized_gains=realized_gains,
+            estimated_tax=estimated_tax,
         )
 
 

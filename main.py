@@ -212,6 +212,33 @@ Examples:
         help="Minimum trade size in dollars (default: 100.0)",
     )
 
+    parser.add_argument(
+        "--tax-rate",
+        type=float,
+        default=0.0,
+        help=(
+            "Tax rate on realized capital gains, using each holding's cost "
+            "basis; 0 for a tax-advantaged account (default: 0.0)"
+        ),
+    )
+    parser.add_argument(
+        "--cost-horizon-years",
+        type=float,
+        default=1.0,
+        help=(
+            "Years over which one-off trading costs and taxes are spread when "
+            "weighed against annual expected return (default: 1.0)"
+        ),
+    )
+    parser.add_argument(
+        "--sell-outside-universe",
+        action="store_true",
+        help=(
+            "Sell holdings that are not in the ETF universe; by default they "
+            "remain candidates and are sold only if it is worth the cost"
+        ),
+    )
+
     # Rebalancing threshold
     parser.add_argument(
         "--rebalance-threshold",
@@ -328,6 +355,9 @@ def main() -> int:
             prior_sharpe=args.prior_sharpe,
             prior_years=args.prior_years,
             max_correlation=args.max_correlation,
+            tax_rate=args.tax_rate,
+            cost_horizon_years=args.cost_horizon_years,
+            sell_outside_universe=args.sell_outside_universe,
         )
 
         # Build optimizer parameters

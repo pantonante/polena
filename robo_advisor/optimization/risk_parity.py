@@ -9,6 +9,7 @@ from robo_advisor.optimization.base import (
     BaseOptimizer,
     OptimizationProblem,
     OptimizationResult,
+    TradingFrictions,
 )
 
 
@@ -156,18 +157,25 @@ class RiskParityOptimizer(BaseOptimizer):
         returns: pd.DataFrame,
         constraints: AllocationConstraints,
         ticker_to_asset_class: dict[str, str],
+        frictions: TradingFrictions | None = None,
     ) -> OptimizationResult:
         """Optimize, then scale down to the volatility target if one is set.
+
+        Risk parity targets a risk split and has no return objective to weigh
+        trading costs against, so ``frictions`` does not change the weights.
 
         Args:
             returns: DataFrame of asset returns (dates x tickers).
             constraints: Allocation constraints to satisfy.
             ticker_to_asset_class: Mapping of ticker to asset class.
+            frictions: Accepted for a uniform interface; not used.
 
         Returns:
             OptimizationResult with optimal weights.
         """
-        result = super().optimize(returns, constraints, ticker_to_asset_class)
+        result = super().optimize(
+            returns, constraints, ticker_to_asset_class, frictions
+        )
         if not result.success or self.target_volatility is None:
             return result
 

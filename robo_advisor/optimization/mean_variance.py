@@ -101,8 +101,13 @@ class MeanVarianceOptimizer(BaseOptimizer):
         y = cp.Variable(problem.n_assets, nonneg=True)
         kappa = cp.Variable(nonneg=True)
 
+        # Excess return net of the cost of trading into the portfolio. The
+        # cost scales with y like everything else; "at least 1" is tight at
+        # the optimum and keeps the constraint convex.
+        net_excess_return = excess_returns @ y - self._trading_cost(problem, y, kappa)
+
         constraints = [
-            excess_returns @ y == 1,
+            net_excess_return >= 1,
             cp.sum(y) == kappa,
             y >= problem.lower * kappa,
             y <= problem.upper * kappa,
@@ -122,7 +127,7 @@ class MeanVarianceOptimizer(BaseOptimizer):
     def _solve_utility(
         self, problem: OptimizationProblem, return_weight: float
     ) -> np.ndarray | None:
-        """Maximize return_weight * E[R] - 0.5 * risk_aversion * variance.
+        """Maximize return_weight * E[R] - cost - 0.5 * risk_aversion * variance.
 
         With return_weight 0 this is the minimum-variance portfolio, whatever
         the risk aversion.
@@ -139,6 +144,7 @@ class MeanVarianceOptimizer(BaseOptimizer):
         variance = cp.quad_form(w, cp.psd_wrap(problem.covariance))
         utility = (
             return_weight * (problem.expected_returns @ w)
+            - self._trading_cost(problem, w)
             - 0.5 * risk_aversion * variance
         )
         if not self._run(cp.Problem(cp.Maximize(utility), constraints)):

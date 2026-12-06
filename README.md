@@ -111,6 +111,11 @@ python main.py \
 | `--commission-per-trade` | 0.0 | Fixed commission per trade ($) |
 | `--spread-bps` | 5.0 | Estimated bid-ask spread (basis points) |
 | `--min-trade-value` | 100.0 | Minimum trade size ($) |
+| `--tax-rate` | 0.0 | Tax rate on realized capital gains, applied to each holding's gain over its cost basis. Use 0 for a tax-advantaged account |
+| `--cost-horizon-years` | 1.0 | Years over which one-off trading costs and taxes are spread when weighed against annual expected return. Longer horizons make trading cheaper relative to its benefit |
+| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they remain candidates and are sold only if it is worth the cost |
+
+Mean-Variance and Minimum CVaR start from the current portfolio: the spread on every trade and the tax on selling a holding at a gain are subtracted from the objective, so a trade happens only when its benefit exceeds its cost. Risk Parity has no return objective to weigh costs against and ignores them. A holding with too little history to optimize is left untouched.
 
 #### Constraint Parameters
 

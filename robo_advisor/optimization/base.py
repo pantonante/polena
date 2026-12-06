@@ -1,8 +1,9 @@
 """Base optimizer class for portfolio optimization."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import cvxpy as cp
 import numpy as np
 import pandas as pd
 
@@ -46,6 +47,29 @@ class OptimizationResult:
 
 
 @dataclass
+class TradingFrictions:
+    """What it costs to move away from the current portfolio.
+
+    Costs are fractions of the amount traded. They are spread over
+    ``horizon_years`` so that a one-off cost can be weighed against annual
+    expected return: a 1% cost with a two-year horizon counts as 0.5% a year.
+
+    Attributes:
+        current_weights: Current weight per ticker (cash excluded).
+        buy_cost: Cost per ticker of buying, e.g. the bid-ask spread.
+        sell_cost: Cost per ticker of selling: spread plus any tax on gains.
+        default_cost: Cost used for tickers missing from the maps above.
+        horizon_years: Years over which the cost is spread.
+    """
+
+    current_weights: dict[str, float] = field(default_factory=dict)
+    buy_cost: dict[str, float] = field(default_factory=dict)
+    sell_cost: dict[str, float] = field(default_factory=dict)
+    default_cost: float = 0.0
+    horizon_years: float = 1.0
+
+
+@dataclass
 class OptimizationProblem:
     """Everything a solver needs for one optimization.
 
@@ -61,6 +85,10 @@ class OptimizationProblem:
         class_matrix: class_matrix[i, j] is 1 if ticker j is in class i.
         class_lower: Minimum total weight per asset class.
         class_upper: Maximum total weight per asset class.
+        current_weights: Current weight per ticker, or None to ignore the
+            current portfolio.
+        buy_cost: Annualized cost of buying, per unit of weight.
+        sell_cost: Annualized cost of selling, per unit of weight.
     """
 
     tickers: list[str]
@@ -74,6 +102,9 @@ class OptimizationProblem:
     class_matrix: np.ndarray
     class_lower: np.ndarray
     class_upper: np.ndarray
+    current_weights: np.ndarray | None = None
+    buy_cost: np.ndarray | None = None
+    sell_cost: np.ndarray | None = None
 
     @property
     def n_assets(self) -> int:
@@ -127,6 +158,7 @@ class BaseOptimizer(ABC):
         returns: pd.DataFrame,
         constraints: AllocationConstraints,
         ticker_to_asset_class: dict[str, str],
+        frictions: TradingFrictions | None = None,
     ) -> OptimizationResult:
         """Optimize portfolio weights.
 
@@ -140,6 +172,9 @@ class BaseOptimizer(ABC):
             returns: DataFrame of asset returns (dates x tickers).
             constraints: Allocation constraints to satisfy.
             ticker_to_asset_class: Mapping of ticker to asset class.
+            frictions: Current portfolio and trading costs. When given, the
+                cost of trading away from the current weights is weighed
+                against the benefit.
 
         Returns:
             OptimizationResult with optimal weights.
@@ -158,7 +193,7 @@ class BaseOptimizer(ABC):
         dropped: list[str] = []
         while True:
             problem = self._build_problem(
-                returns[candidates], constraints, ticker_to_asset_class
+                returns[candidates], constraints, ticker_to_asset_class, frictions
             )
             infeasible = self._check_feasible(problem, constraints)
             if infeasible:
@@ -221,6 +256,7 @@ class BaseOptimizer(ABC):
         returns: pd.DataFrame,
         constraints: AllocationConstraints,
         ticker_to_asset_class: dict[str, str],
+        frictions: TradingFrictions | None = None,
     ) -> OptimizationProblem:
         """Estimate inputs and translate the constraints into bounds."""
         tickers = list(returns.columns)
@@ -245,6 +281,20 @@ class BaseOptimizer(ABC):
         )
         bounds = [constraints.get_asset_class_bounds(ac) for ac in asset_classes]
 
+        current_weights = buy_cost = sell_cost = None
+        if frictions is not None:
+            horizon = max(frictions.horizon_years, 1e-9)
+            default = frictions.default_cost
+            current_weights = np.array(
+                [frictions.current_weights.get(t, 0.0) for t in tickers]
+            )
+            buy_cost = np.array(
+                [frictions.buy_cost.get(t, default) for t in tickers]
+            ) / horizon
+            sell_cost = np.array(
+                [frictions.sell_cost.get(t, default) for t in tickers]
+            ) / horizon
+
         return OptimizationProblem(
             tickers=tickers,
             ticker_classes=[ticker_to_asset_class.get(t, "unknown") for t in tickers],
@@ -257,7 +307,33 @@ class BaseOptimizer(ABC):
             class_matrix=class_matrix,
             class_lower=np.array([b[0] for b in bounds]),
             class_upper=np.array([b[1] for b in bounds]),
+            current_weights=current_weights,
+            buy_cost=buy_cost,
+            sell_cost=sell_cost,
         )
+
+    @staticmethod
+    def _trading_cost(
+        problem: OptimizationProblem, weights: cp.Expression, scale: cp.Expression | float = 1.0
+    ) -> cp.Expression | float:
+        """Annualized cost of trading from the current weights to ``weights``.
+
+        Convex in the weights, so it can be subtracted from a return that is
+        being maximized.
+
+        Args:
+            problem: Problem carrying the current weights and cost rates.
+            weights: cvxpy expression for the new weights.
+            scale: Multiplier applied to the current weights, for solvers that
+                work with scaled weights.
+
+        Returns:
+            cvxpy expression for the cost, or 0.0 when there are no frictions.
+        """
+        if problem.current_weights is None:
+            return 0.0
+        change = weights - problem.current_weights * scale
+        return problem.buy_cost @ cp.pos(change) + problem.sell_cost @ cp.pos(-change)
 
     @staticmethod
     def _check_feasible(

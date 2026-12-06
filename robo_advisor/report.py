@@ -62,6 +62,8 @@ class ReportGenerator:
                 "should_rebalance": result.should_rebalance,
                 "total_transaction_cost": result.total_transaction_cost,
                 "residual_cash": result.residual_cash,
+                "realized_gains": result.realized_gains,
+                "estimated_tax": result.estimated_tax,
                 "current_expense_ratio": result.current_expense_ratio,
                 "projected_expense_ratio": result.projected_expense_ratio,
             },
@@ -143,6 +145,8 @@ class ReportGenerator:
             )
             + " |",
             f"| Residual Cash | ${result.residual_cash:,.2f} |",
+            f"| Realized Gains from Sales | ${result.realized_gains:,.2f} |",
+            f"| Estimated Tax | ${result.estimated_tax:,.2f} |",
             f"| History Used | {self._history_text(result)} |",
             "",
         ]
@@ -388,6 +392,10 @@ class ReportGenerator:
         table.add_row(
             "Residual Cash (from rounding)", f"${result.residual_cash:,.2f}"
         )
+        table.add_row(
+            "Realized Gains from Sales", f"${result.realized_gains:,.2f}"
+        )
+        table.add_row("Estimated Tax", f"${result.estimated_tax:,.2f}")
         table.add_row("History Used", self._history_text(result))
 
         self.console.print(table)

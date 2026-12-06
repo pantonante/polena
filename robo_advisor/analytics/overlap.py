@@ -7,6 +7,7 @@ def find_redundant_tickers(
     returns: pd.DataFrame,
     max_correlation: float = 0.95,
     priority: list[str] | None = None,
+    protected: set[str] | None = None,
 ) -> dict[str, tuple[str, float]]:
     """Find tickers that duplicate one that is already kept.
 
@@ -21,6 +22,7 @@ def find_redundant_tickers(
         max_correlation: Highest correlation allowed between two kept tickers.
         priority: Tickers in order of preference; earlier ones are kept over
             later ones. Tickers not listed come last, in column order.
+        protected: Tickers that are never reported as redundant.
 
     Returns:
         Mapping of each redundant ticker to (the ticker kept instead, their
@@ -36,8 +38,9 @@ def find_redundant_tickers(
     kept: list[str] = []
     redundant: dict[str, tuple[str, float]] = {}
 
+    protected = protected or set()
     for ticker in ordered:
-        if kept:
+        if kept and ticker not in protected:
             with_kept = correlation.loc[ticker, kept]
             closest = with_kept.idxmax()
             if with_kept[closest] > max_correlation:
