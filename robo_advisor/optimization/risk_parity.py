@@ -1,27 +1,35 @@
 """Risk Parity portfolio optimization."""
 
+import cvxpy as cp
 import numpy as np
-from scipy.optimize import minimize
+import pandas as pd
 
-from robo_advisor.optimization.base import BaseOptimizer, OptimizationProblem
+from robo_advisor.models.constraints import AllocationConstraints
+from robo_advisor.optimization.base import (
+    BaseOptimizer,
+    OptimizationProblem,
+    OptimizationResult,
+)
 
 
 class RiskParityOptimizer(BaseOptimizer):
-    """Risk Parity portfolio optimizer.
+    """Hierarchical Risk Parity portfolio optimizer.
 
-    Allocates weights such that each asset contributes equally to
-    portfolio risk (volatility).
+    Risk is budgeted in two levels. Asset classes share portfolio risk
+    equally, and within a class every ETF contributes the same share of that
+    class's risk. Budgeting by class first means that listing more ETFs for
+    one theme does not give that theme more of the risk.
 
-    The marginal risk contribution of asset i is:
-        MRC_i = (Σw)_i / σ_p
+    The risk contribution of asset i is:
+        RC_i = w_i * (Σw)_i / σ_p
 
-    The risk contribution is:
-        RC_i = w_i * MRC_i
-
-    Risk parity sets RC_i = RC_j for all i, j.
+    Allocation targets and position caps still apply as hard constraints, so
+    when a target band is tight the class-level split ends at the edge of the
+    band closest to equal risk.
 
     Attributes:
-        target_volatility: Optional target portfolio volatility for scaling.
+        target_volatility: Optional volatility target. When the risk parity
+            portfolio is more volatile than this, part of it is held in cash.
     """
 
     def __init__(
@@ -39,7 +47,8 @@ class RiskParityOptimizer(BaseOptimizer):
         Args:
             risk_free_rate: Annual risk-free rate.
             trading_days_per_year: Trading days for annualization.
-            target_volatility: Optional target annualized volatility.
+            target_volatility: Optional target annualized volatility. Met by
+                holding cash; leverage is never used.
             return_estimator: 'shrunk' or 'historical' expected returns.
             shrink_covariance: Whether to shrink the covariance estimate.
             prior_sharpe: Annual Sharpe ratio assumed by the return prior.
@@ -71,39 +80,23 @@ class RiskParityOptimizer(BaseOptimizer):
         if port_vol < 1e-10:
             return np.zeros_like(weights)
 
-        # Marginal risk contribution
-        mrc = cov_matrix @ weights / port_vol
+        return weights * (cov_matrix @ weights) / port_vol
 
-        # Risk contribution
-        rc = weights * mrc
-
-        return rc
-
-    def _risk_parity_objective(
-        self, weights: np.ndarray, cov_matrix: np.ndarray
-    ) -> float:
-        """Objective function for risk parity.
-
-        Minimizes the sum of squared differences between risk contributions.
-
-        Args:
-            weights: Portfolio weights.
-            cov_matrix: Covariance matrix.
-
-        Returns:
-            Objective value (0 when perfect risk parity).
-        """
+    def _risk_shares(self, weights: np.ndarray, cov_matrix: np.ndarray) -> np.ndarray:
+        """Each asset's share of portfolio risk (sums to 1)."""
         rc = self._risk_contribution(weights, cov_matrix)
-        n = len(weights)
-
-        # Target: equal risk contribution
-        target_rc = rc.sum() / n
-
-        # Sum of squared deviations from target
-        return np.sum((rc - target_rc) ** 2)
+        total = rc.sum()
+        return rc / total if total > 0 else rc
 
     def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
         """Solve the risk parity problem.
+
+        Uses the convex risk budgeting formulation (Spinu, 2013; Richard &
+        Roncalli, 2019): minimize 0.5 * y'Σy - Σ b_i log(y_i) over y > 0 and
+        normalize y to get weights. Without binding constraints the solution
+        has risk shares exactly equal to the budgets b. The weight
+        constraints are written in terms of y's total, which keeps them
+        linear, so the problem stays convex with a unique solution.
 
         Args:
             problem: Estimates, bounds and asset class limits.
@@ -114,51 +107,89 @@ class RiskParityOptimizer(BaseOptimizer):
         cov_matrix = problem.covariance
         n_assets = problem.n_assets
 
-        # Initial weights (equal weight)
-        x0 = np.ones(n_assets) / n_assets
+        class_names = sorted(set(problem.ticker_classes))
+        groups = [
+            np.array([i for i, c in enumerate(problem.ticker_classes) if c == name])
+            for name in class_names
+        ]
 
-        # Weights sum to 1
-        scipy_constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
+        # Equal risk per class, split equally among the class's ETFs.
+        budgets = np.zeros(n_assets)
+        for members in groups:
+            budgets[members] = 1.0 / (len(groups) * len(members))
 
-        # Asset class constraints
-        for i in range(len(problem.asset_classes)):
-            row = problem.class_matrix[i]
-            scipy_constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, row=row, lb=problem.class_lower[i]: row @ w - lb,
-                }
-            )
-            scipy_constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, row=row, ub=problem.class_upper[i]: ub - row @ w,
-                }
-            )
+        y = cp.Variable(n_assets, pos=True)
+        total = cp.sum(y)
+        objective = 0.5 * cp.quad_form(y, cp.psd_wrap(cov_matrix)) - budgets @ cp.log(y)
 
-        # For risk parity, we typically want positive weights
-        bounds = [(max(lb, 0.001), ub) for lb, ub in zip(problem.lower, problem.upper)]
+        cvxpy_constraints = [y <= cp.multiply(problem.upper, total)]
+        if problem.lower.any():
+            cvxpy_constraints.append(y >= cp.multiply(problem.lower, total))
+        if problem.asset_classes:
+            class_totals = problem.class_matrix @ y
+            cvxpy_constraints.append(class_totals >= problem.class_lower * total)
+            cvxpy_constraints.append(class_totals <= problem.class_upper * total)
 
-        def objective(w: np.ndarray) -> float:
-            return self._risk_parity_objective(w, cov_matrix)
+        cvxpy_problem = cp.Problem(cp.Minimize(objective), cvxpy_constraints)
+        try:
+            cvxpy_problem.solve(solver=cp.CLARABEL)
+        except cp.error.SolverError as e:
+            return None, f"Risk Parity optimization failed: {e}"
+        if cvxpy_problem.status not in ("optimal", "optimal_inaccurate"):
+            return None, f"Risk Parity optimization failed: {cvxpy_problem.status}"
 
-        result = minimize(
-            objective,
-            x0,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=scipy_constraints,
-            options={"maxiter": 1000, "ftol": 1e-12},
+        weights = np.array(y.value).flatten()
+        weights = weights / weights.sum()
+
+        shares = self._risk_shares(weights, cov_matrix)
+        class_shares = ", ".join(
+            f"{name} {shares[members].sum():.0%}"
+            for name, members in zip(class_names, groups)
         )
-
-        if not result.success:
-            return None, f"Optimization failed: {result.message}"
-
-        weights = result.x
-        rc = self._risk_contribution(weights, cov_matrix)
-        rc_pct = rc / rc.sum() if rc.sum() > 0 else rc
 
         return weights, (
-            f"Risk Parity optimization converged. "
-            f"Risk contribution range: {rc_pct.min():.2%} - {rc_pct.max():.2%}"
+            f"Risk Parity optimization converged. Risk by asset class: {class_shares}"
         )
+
+    def optimize(
+        self,
+        returns: pd.DataFrame,
+        constraints: AllocationConstraints,
+        ticker_to_asset_class: dict[str, str],
+    ) -> OptimizationResult:
+        """Optimize, then scale down to the volatility target if one is set.
+
+        Args:
+            returns: DataFrame of asset returns (dates x tickers).
+            constraints: Allocation constraints to satisfy.
+            ticker_to_asset_class: Mapping of ticker to asset class.
+
+        Returns:
+            OptimizationResult with optimal weights.
+        """
+        result = super().optimize(returns, constraints, ticker_to_asset_class)
+        if not result.success or self.target_volatility is None:
+            return result
+
+        volatility = result.expected_volatility
+        if volatility <= self.target_volatility:
+            result.message += (
+                f". Target volatility {self.target_volatility:.1%} is above the "
+                f"portfolio's {volatility:.1%}; reaching it would need leverage, "
+                "so the weights are unchanged"
+            )
+            return result
+
+        # Hold the risk parity portfolio at a fraction and the rest in cash.
+        invested = self.target_volatility / volatility
+        result.weights = {t: w * invested for t, w in result.weights.items()}
+        result.cash_weight = 1.0 - invested
+        result.expected_return = (
+            invested * result.expected_return + (1.0 - invested) * self.risk_free_rate
+        )
+        result.expected_volatility = self.target_volatility
+        result.message += (
+            f". Scaled to {self.target_volatility:.1%} target volatility: "
+            f"{invested:.1%} invested, {1.0 - invested:.1%} cash"
+        )
+        return result

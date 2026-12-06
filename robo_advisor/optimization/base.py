@@ -32,6 +32,8 @@ class OptimizationResult:
         sharpe_ratio: Sharpe ratio of optimal portfolio.
         success: Whether optimization was successful.
         message: Additional information about the optimization.
+        cash_weight: Share of the portfolio deliberately left in cash. The
+            weights sum to one minus this.
     """
 
     weights: dict[str, float]
@@ -40,6 +42,7 @@ class OptimizationResult:
     sharpe_ratio: float
     success: bool = True
     message: str = ""
+    cash_weight: float = 0.0
 
 
 @dataclass
@@ -48,6 +51,7 @@ class OptimizationProblem:
 
     Attributes:
         tickers: Candidate tickers, in the order used by every array below.
+        ticker_classes: Asset class of each ticker.
         returns: Daily returns for the candidates (dates x tickers).
         expected_returns: Annualized expected return per ticker.
         covariance: Annualized covariance matrix.
@@ -60,6 +64,7 @@ class OptimizationProblem:
     """
 
     tickers: list[str]
+    ticker_classes: list[str]
     returns: pd.DataFrame
     expected_returns: np.ndarray
     covariance: np.ndarray
@@ -242,6 +247,7 @@ class BaseOptimizer(ABC):
 
         return OptimizationProblem(
             tickers=tickers,
+            ticker_classes=[ticker_to_asset_class.get(t, "unknown") for t in tickers],
             returns=returns,
             expected_returns=self._expected_returns(returns).to_numpy(),
             covariance=self._covariance(returns).to_numpy(),

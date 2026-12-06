@@ -6,7 +6,7 @@ A sophisticated robo-advisor CLI tool for rebalancing ETF and stock portfolios u
 
 - **Multiple Optimization Strategies**
   - Mean-Variance (Markowitz) optimization with max Sharpe ratio or risk aversion modes
-  - Risk Parity for equal risk contribution across assets
+  - Risk Parity with equal risk per asset class, split equally among the ETFs in each class
   - Minimum CVaR (Conditional Value at Risk) for tail risk optimization
 
 - **Comprehensive Risk Metrics**
@@ -95,7 +95,7 @@ python main.py \
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--target-volatility` | None | Target annualized volatility |
+| `--target-volatility` | None | Target annualized volatility. If the risk parity portfolio is more volatile, it is scaled down and the rest held as cash. Leverage is never used, so a target above the portfolio's volatility changes nothing |
 
 #### CVaR Parameters
 
@@ -333,18 +333,20 @@ The optimizer supports two modes:
 
 #### Description
 
-Risk Parity allocates portfolio weights so that each asset contributes equally to total portfolio risk. Rather than focusing on dollar amounts or target returns, it equalizes the risk contribution of each holding.
+Risk Parity allocates portfolio weights so that risk, rather than dollars, is spread evenly. Risk is budgeted in two levels: asset classes share portfolio risk equally, and within a class each ETF contributes the same share of that class's risk. Listing five technology funds therefore does not give technology five times the risk budget.
 
 The risk contribution of asset i is: `RC_i = w_i × (Σw)_i / σ_portfolio`
 
 Risk parity seeks: `RC_equity = RC_bonds = RC_commodities = ...`
 
+The `--allocation` band and position caps still apply as hard constraints. With a band such as 80% equity ± 5%, equal risk across classes is not reachable, and the result sits at the edge of the band closest to it.
+
 #### How It Works
 
 1. Calculates the covariance matrix of asset returns
 2. For any weight allocation, computes each asset's marginal risk contribution
-3. Finds weights where each asset contributes the same amount of risk to the portfolio
-4. Optionally scales to a target volatility level
+3. Solves the convex risk budgeting problem (minimize `½ y'Σy − Σ bᵢ log yᵢ`), which has a unique solution
+4. Optionally scales down to a target volatility by holding cash
 
 #### Pros
 

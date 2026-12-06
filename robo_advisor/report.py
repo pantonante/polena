@@ -198,8 +198,12 @@ class ReportGenerator:
             diff = target - current
             lines.append(f"| {ticker} | {current:.2%} | {target:.2%} | {diff:+.2%} |")
         cash_current = result.current_weights.get("_CASH", 0.0)
-        if cash_current > 0.001:
-            lines.append(f"| Cash | {cash_current:.2%} | 0.00% | {-cash_current:+.2%} |")
+        cash_target = self._target_cash_weight(result)
+        if cash_current > 0.001 or cash_target > 0.001:
+            lines.append(
+                f"| Cash | {cash_current:.2%} | {cash_target:.2%} | "
+                f"{cash_target - cash_current:+.2%} |"
+            )
         lines.extend(["", "## Recommended Trades", ""])
         if not result.trades:
             lines.append("*No trades recommended.*")
@@ -302,6 +306,12 @@ class ReportGenerator:
             ])
         lines.append("")
         return "\n".join(lines)
+
+    @staticmethod
+    def _target_cash_weight(result: RebalancingResult) -> float:
+        """Share of the target portfolio that is not invested."""
+        invested = sum(w for t, w in result.target_weights.items() if t != "_CASH")
+        return max(0.0, 1.0 - invested)
 
     @staticmethod
     def _history_text(result: RebalancingResult) -> str:
@@ -468,12 +478,15 @@ class ReportGenerator:
 
         # Add cash row if present
         cash_current = result.current_weights.get("_CASH", 0.0)
-        if cash_current > 0.001:
+        cash_target = self._target_cash_weight(result)
+        if cash_current > 0.001 or cash_target > 0.001:
+            diff = cash_target - cash_current
+            diff_style = "green" if diff >= 0 else "red"
             table.add_row(
                 "[dim]Cash[/dim]",
                 f"{cash_current:.2%}",
-                "0.00%",
-                f"[red]{-cash_current:+.2%}[/red]",
+                f"{cash_target:.2%}",
+                f"[{diff_style}]{diff:+.2%}[/{diff_style}]",
             )
 
         self.console.print(table)

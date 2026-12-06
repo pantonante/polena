@@ -404,6 +404,9 @@ class RebalancingEngine:
             if weight > 0:
                 ac = ticker_to_ac.get(ticker, "unknown")
                 target_allocation[ac] = target_allocation.get(ac, 0.0) + weight
+        target_cash = 1.0 - sum(target_weights.values())
+        if target_cash > 1e-6:
+            target_allocation["cash"] = target_cash
 
         # Calculate drift
         drift = self.calculate_drift(current_allocation, constraints.asset_class_targets)
