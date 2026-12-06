@@ -13,6 +13,7 @@ from robo_advisor.costs.transaction import (
     TransactionCostModel,
 )
 from robo_advisor.data.fetcher import DataFetcher
+from robo_advisor.data.history import select_estimation_window
 from robo_advisor.models.constraints import AllocationConstraints
 from robo_advisor.models.etf_universe import ETFUniverse
 from robo_advisor.models.portfolio import Portfolio
@@ -41,6 +42,10 @@ class RebalancingResult:
         should_rebalance: Whether rebalancing is recommended.
         portfolio_value: Total portfolio value.
         residual_cash: Cash left unallocated due to rounding shares to integers.
+        estimation_start: First date of the return history used.
+        estimation_end: Last date of the return history used.
+        estimation_days: Number of daily observations used.
+        excluded_tickers: Tickers left out of the optimization, with the reason.
     """
 
     current_weights: dict[str, float]
@@ -59,6 +64,10 @@ class RebalancingResult:
     residual_cash: float = 0.0
     current_allocation_by_class: dict[str, float] = field(default_factory=dict)
     target_allocation_by_class: dict[str, float] = field(default_factory=dict)
+    estimation_start: str | None = None
+    estimation_end: str | None = None
+    estimation_days: int = 0
+    excluded_tickers: dict[str, str] = field(default_factory=dict)
 
 
 class RebalancingEngine:
@@ -82,6 +91,7 @@ class RebalancingEngine:
         spread_bps: float = 5.0,
         min_trade_value: float = 100.0,
         cvar_confidence: float = 0.95,
+        min_history_days: int = 252,
     ) -> None:
         """Initialize RebalancingEngine.
 
@@ -93,11 +103,14 @@ class RebalancingEngine:
             spread_bps: Bid-ask spread in basis points.
             min_trade_value: Minimum trade size.
             cvar_confidence: Confidence level for CVaR.
+            min_history_days: Minimum days of history a ticker needs to be
+                included in the optimization.
         """
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
         self.rebalance_threshold = rebalance_threshold
         self.cvar_confidence = cvar_confidence
+        self.min_history_days = min_history_days
 
         self.data_fetcher = DataFetcher(
             lookback_years=lookback_years,
@@ -231,15 +244,40 @@ class RebalancingEngine:
 
         # Fetch historical returns
         print("Fetching historical data...")
-        returns = self.data_fetcher.get_returns(
+        raw_returns = self.data_fetcher.get_returns(
             universe_tickers, include_benchmark=True
+        )
+
+        # Drop tickers with too little history rather than letting the
+        # youngest one shorten the window for all the others.
+        benchmark_ticker = self.data_fetcher.benchmark_ticker
+        window = select_estimation_window(
+            raw_returns,
+            min_history_days=self.min_history_days,
+            always_keep=[benchmark_ticker],
+        )
+        returns = window.returns
+        excluded_tickers = {
+            t: reason for t, reason in window.excluded.items() if t != benchmark_ticker
+        }
+        for ticker, reason in excluded_tickers.items():
+            print(f"Warning: excluding {ticker} from optimization ({reason})")
+
+        optimizable_tickers = [t for t in universe_tickers if t in returns.columns]
+        if not optimizable_tickers or window.n_days < 2:
+            raise ValueError(
+                "No ETF in the universe has enough price history to optimize. "
+                "Lower --min-history-days or check the tickers."
+            )
+        print(
+            f"Using {window.n_days} trading days "
+            f"({window.start:%Y-%m-%d} to {window.end:%Y-%m-%d}) "
+            f"for {len(optimizable_tickers)} ETFs"
         )
 
         # Get benchmark returns
         benchmark_returns = (
-            returns[self.data_fetcher.benchmark_ticker]
-            if self.data_fetcher.benchmark_ticker in returns.columns
-            else None
+            returns[benchmark_ticker] if benchmark_ticker in returns.columns else None
         )
 
         # Calculate current portfolio returns
@@ -256,7 +294,7 @@ class RebalancingEngine:
         print(f"Running {optimizer_method} optimization...")
         optimizer = self.create_optimizer(optimizer_method, **optimizer_params)
         optimization_result = optimizer.optimize(
-            returns[universe_tickers],
+            returns[optimizable_tickers],
             constraints,
             ticker_to_ac,
         )
@@ -325,6 +363,10 @@ class RebalancingEngine:
             residual_cash=residual_cash,
             current_allocation_by_class=current_allocation,
             target_allocation_by_class=target_allocation,
+            estimation_start=f"{window.start:%Y-%m-%d}",
+            estimation_end=f"{window.end:%Y-%m-%d}",
+            estimation_days=window.n_days,
+            excluded_tickers=excluded_tickers,
         )
 
 

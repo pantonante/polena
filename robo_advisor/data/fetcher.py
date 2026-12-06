@@ -51,7 +51,8 @@ class DataFetcher:
             include_benchmark: Whether to include benchmark in data.
 
         Returns:
-            DataFrame with dates as index and tickers as columns.
+            DataFrame with dates as index and tickers as columns. Prices are
+            NaN on dates where a ticker has no data.
         """
         all_tickers = list(tickers)
         if include_benchmark and self.benchmark_ticker not in all_tickers:
@@ -69,14 +70,17 @@ class DataFetcher:
             auto_adjust=True,
         )
 
-        # Handle single ticker case
-        if len(all_tickers) == 1:
-            prices = data["Close"].to_frame(name=all_tickers[0])
-        else:
-            prices = data["Close"]
+        prices = data["Close"]
+        if isinstance(prices, pd.Series):
+            prices = prices.to_frame(name=all_tickers[0])
 
-        # Drop rows with any missing values
-        prices = prices.dropna()
+        # Keep every ticker as a column, even one whose download failed.
+        prices = prices.reindex(columns=all_tickers)
+
+        # Only drop dates with no prices at all. A ticker that started trading
+        # late keeps NaN before its inception; dropping those rows here would
+        # shorten the history of every other ticker to match it.
+        prices = prices.dropna(how="all")
 
         return prices
 
@@ -122,11 +126,12 @@ class DataFetcher:
             include_benchmark: Whether to include benchmark in data.
 
         Returns:
-            DataFrame with daily returns.
+            DataFrame with daily returns. Values are NaN on dates where a
+            ticker has no price; use select_estimation_window to align them.
         """
         prices = self.get_historical_prices(tickers, include_benchmark)
-        returns = prices.pct_change().dropna()
-        return returns
+        returns = prices.pct_change(fill_method=None).iloc[1:]
+        return returns.dropna(how="all")
 
     def get_ticker_info(self, ticker: str) -> dict[str, Any]:
         """Get detailed info for a ticker from yfinance.

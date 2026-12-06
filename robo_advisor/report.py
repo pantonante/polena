@@ -104,6 +104,12 @@ class ReportGenerator:
                 "current": result.current_metrics,
                 "projected": result.projected_metrics,
             },
+            "data": {
+                "estimation_start": result.estimation_start,
+                "estimation_end": result.estimation_end,
+                "estimation_days": result.estimation_days,
+                "excluded_tickers": result.excluded_tickers,
+            },
         }
 
         return json.dumps(output, indent=2)
@@ -137,10 +143,20 @@ class ReportGenerator:
             )
             + " |",
             f"| Residual Cash | ${result.residual_cash:,.2f} |",
-            "",
-            "## Optimization Result",
+            f"| History Used | {self._history_text(result)} |",
             "",
         ]
+        if result.excluded_tickers:
+            lines.extend([
+                "## Excluded Tickers",
+                "",
+                "| Ticker | Reason |",
+                "|--------|--------|",
+            ])
+            for ticker, reason in sorted(result.excluded_tickers.items()):
+                lines.append(f"| {ticker} | {reason} |")
+            lines.append("")
+        lines.extend(["## Optimization Result", ""])
         opt = result.optimization_result
         lines.extend([
             "| Metric | Value |",
@@ -280,6 +296,16 @@ class ReportGenerator:
         lines.append("")
         return "\n".join(lines)
 
+    @staticmethod
+    def _history_text(result: RebalancingResult) -> str:
+        """Describe the return history the estimates are based on."""
+        if not result.estimation_days:
+            return "N/A"
+        return (
+            f"{result.estimation_days} trading days "
+            f"({result.estimation_start} to {result.estimation_end})"
+        )
+
     def _generate_text(self, result: RebalancingResult) -> None:
         """Generate rich text report.
 
@@ -345,9 +371,19 @@ class ReportGenerator:
         table.add_row(
             "Residual Cash (from rounding)", f"${result.residual_cash:,.2f}"
         )
+        table.add_row("History Used", self._history_text(result))
 
         self.console.print(table)
         self.console.print()
+
+        if result.excluded_tickers:
+            excluded = Table(title="Excluded Tickers", border_style="yellow")
+            excluded.add_column("Ticker", style="cyan")
+            excluded.add_column("Reason")
+            for ticker, reason in sorted(result.excluded_tickers.items()):
+                excluded.add_row(ticker, reason)
+            self.console.print(excluded)
+            self.console.print()
 
     def _print_optimization_result(self, result: RebalancingResult) -> None:
         """Print optimization result section."""

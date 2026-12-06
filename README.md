@@ -70,6 +70,7 @@ python main.py \
 |----------|---------|-------------|
 | `--risk-free-rate` | 0.05 | Annual risk-free rate |
 | `--lookback-years` | 3 | Years of historical data for analysis |
+| `--min-history-days` | 252 | Minimum trading days of history an ETF needs to be optimized. Younger ETFs are excluded and listed in the report, so they cannot shorten the history used for the others |
 | `--cvar-confidence` | 0.95 | CVaR confidence level (e.g., 0.95 for 95%) |
 
 #### Mean-Variance Parameters

@@ -89,6 +89,15 @@ Examples:
         default=3,
         help="Years of historical data to use (default: 3)",
     )
+    parser.add_argument(
+        "--min-history-days",
+        type=int,
+        default=252,
+        help=(
+            "Minimum trading days of history an ETF needs to be optimized; "
+            "younger ETFs are excluded (default: 252)"
+        ),
+    )
 
     # Mean-Variance parameters
     parser.add_argument(
@@ -224,6 +233,7 @@ def main() -> int:
             spread_bps=args.spread_bps,
             min_trade_value=args.min_trade_value,
             cvar_confidence=args.cvar_confidence,
+            min_history_days=args.min_history_days,
         )
 
         # Build optimizer parameters
