@@ -59,7 +59,11 @@ class ReportGenerator:
             "summary": {
                 "portfolio_value": result.portfolio_value,
                 "drift": result.drift,
+                "rebalance_threshold": result.rebalance_threshold,
+                "idle_cash_weight": result.idle_cash_weight,
+                "cash_threshold": result.cash_threshold,
                 "should_rebalance": result.should_rebalance,
+                "rebalance_reasons": result.rebalance_reasons,
                 "total_transaction_cost": result.total_transaction_cost,
                 "residual_cash": result.residual_cash,
                 "realized_gains": result.realized_gains,
@@ -134,7 +138,10 @@ class ReportGenerator:
             "| Metric | Value |",
             "|--------|-------|",
             f"| Portfolio Value | ${result.portfolio_value:,.2f} |",
-            f"| Current Drift | {result.drift:.2%} |",
+            f"| Drift of Invested Holdings | {result.drift:.2%} "
+            f"(threshold {result.rebalance_threshold:.2%}) |",
+            f"| Uninvested Cash | {result.idle_cash_weight:.2%} "
+            f"(threshold {result.cash_threshold:.2%}) |",
             "| Rebalancing Recommended | "
             + ("Yes" if result.should_rebalance else "No") + " |",
             f"| Total Transaction Cost | ${result.total_transaction_cost:,.2f} |",
@@ -306,7 +313,7 @@ class ReportGenerator:
             lines.extend([
                 "**REBALANCE**",
                 "",
-                f"Portfolio has drifted {result.drift:.1%} from target.",
+                *result.rebalance_reasons,
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio).",
                 f"In-sample Sharpe change: {improvement:+.3f}",
@@ -316,7 +323,7 @@ class ReportGenerator:
             lines.extend([
                 "**HOLD**",
                 "",
-                f"Current drift ({result.drift:.1%}) is within tolerance. No rebalancing needed.",
+                self._hold_reason(result),
             ])
         lines.append("")
         return "\n".join(lines)
@@ -443,6 +450,22 @@ class ReportGenerator:
         self.console.print()
 
     @staticmethod
+    def _hold_reason(result: RebalancingResult) -> str:
+        """Explain why no rebalancing is recommended."""
+        if result.rebalance_reasons:
+            return (
+                " ".join(result.rebalance_reasons)
+                + " However, no trade is large enough or worth its cost, "
+                "so there is nothing to do."
+            )
+        return (
+            f"Drift of the invested holdings ({result.drift:.1%}) is below the "
+            f"{result.rebalance_threshold:.1%} threshold and uninvested cash "
+            f"({result.idle_cash_weight:.1%}) is below "
+            f"{result.cash_threshold:.1%}. No rebalancing needed."
+        )
+
+    @staticmethod
     def _shares_text(shares: float) -> str:
         """Format a share count, keeping the fraction when there is one."""
         shares = abs(shares)
@@ -516,8 +539,10 @@ class ReportGenerator:
         table.add_column("Value", style="bold")
 
         table.add_row("Portfolio Value", f"${result.portfolio_value:,.2f}")
-        table.add_row("Current Drift", f"{result.drift:.2%}")
-        table.add_row("Rebalance Threshold", f"{result.drift:.2%}")
+        table.add_row("Drift of Invested Holdings", f"{result.drift:.2%}")
+        table.add_row("Rebalance Threshold", f"{result.rebalance_threshold:.2%}")
+        table.add_row("Uninvested Cash", f"{result.idle_cash_weight:.2%}")
+        table.add_row("Cash Threshold", f"{result.cash_threshold:.2%}")
         table.add_row(
             "Rebalancing Recommended",
             "[green]Yes[/green]" if result.should_rebalance else "[yellow]No[/yellow]",
@@ -825,7 +850,8 @@ class ReportGenerator:
             message = Text()
             message.append("Recommendation: ", style="bold")
             message.append("REBALANCE\n\n", style="bold green")
-            message.append(f"Your portfolio has drifted {result.drift:.1%} from target.\n")
+            for reason in result.rebalance_reasons:
+                message.append(f"{reason}\n")
             message.append(
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio)\n"
@@ -839,10 +865,7 @@ class ReportGenerator:
             message = Text()
             message.append("Recommendation: ", style="bold")
             message.append("HOLD\n\n", style="bold yellow")
-            message.append(
-                f"Current drift ({result.drift:.1%}) is within tolerance.\n"
-            )
-            message.append("No rebalancing needed at this time.")
+            message.append(self._hold_reason(result))
 
             self.console.print(Panel(message, border_style="yellow"))
 

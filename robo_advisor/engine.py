@@ -44,7 +44,8 @@ class RebalancingResult:
         current_expense_ratio: Weighted expense ratio of current portfolio.
         projected_expense_ratio: Weighted expense ratio after rebalancing.
         optimization_result: Full optimization result.
-        drift: Maximum allocation drift from target.
+        drift: Largest gap between the invested holdings' asset class mix
+            and the target mix. Cash is excluded.
         should_rebalance: Whether rebalancing is recommended.
         portfolio_value: Total portfolio value.
         residual_cash: Cash left after the proposed trades and their costs.
@@ -55,6 +56,10 @@ class RebalancingResult:
         realized_gains: Net capital gains realized by the proposed sales.
         estimated_tax: Tax on those gains at the configured rate.
         backtest: Out-of-sample walk-forward backtest, if it was run.
+        rebalance_threshold: Drift at which rebalancing is triggered.
+        idle_cash_weight: Share of the portfolio currently in cash.
+        cash_threshold: Cash share at which investing it is triggered.
+        rebalance_reasons: What triggered the recommendation to trade.
     """
 
     current_weights: dict[str, float]
@@ -80,6 +85,10 @@ class RebalancingResult:
     realized_gains: float = 0.0
     estimated_tax: float = 0.0
     backtest: BacktestResult | None = None
+    rebalance_threshold: float = 0.0
+    idle_cash_weight: float = 0.0
+    cash_threshold: float = 0.0
+    rebalance_reasons: list[str] = field(default_factory=list)
 
 
 class RebalancingEngine:
@@ -99,6 +108,7 @@ class RebalancingEngine:
         lookback_years: int = 3,
         risk_free_rate: float = 0.05,
         rebalance_threshold: float = 0.05,
+        cash_threshold: float = 0.02,
         commission_per_trade: float = 0.0,
         spread_bps: float = 5.0,
         min_trade_value: float = 100.0,
@@ -122,6 +132,8 @@ class RebalancingEngine:
             lookback_years: Years of historical data for analysis.
             risk_free_rate: Annual risk-free rate.
             rebalance_threshold: Minimum drift to trigger rebalancing.
+            cash_threshold: Minimum share of uninvested cash that triggers
+                investing it.
             commission_per_trade: Fixed commission per trade.
             spread_bps: Bid-ask spread in basis points.
             min_trade_value: Minimum trade size.
@@ -148,6 +160,7 @@ class RebalancingEngine:
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
         self.rebalance_threshold = rebalance_threshold
+        self.cash_threshold = cash_threshold
         self.cvar_confidence = cvar_confidence
         self.min_history_days = min_history_days
         self.max_correlation = max_correlation
@@ -292,18 +305,39 @@ class RebalancingEngine:
             target_allocation: Target allocation by asset class.
 
         Returns:
-            Maximum absolute drift across asset classes.
+            Largest absolute gap between current and target, over the asset
+            classes that have a target.
         """
-        max_drift = 0.0
-        all_classes = set(current_allocation.keys()) | set(target_allocation.keys())
+        return max(
+            (
+                abs(current_allocation.get(asset_class, 0.0) - target)
+                for asset_class, target in target_allocation.items()
+            ),
+            default=0.0,
+        )
 
-        for ac in all_classes:
-            current = current_allocation.get(ac, 0.0)
-            target = target_allocation.get(ac, 0.0)
-            drift = abs(current - target)
-            max_drift = max(max_drift, drift)
+    @staticmethod
+    def _invested_allocation(
+        current_weights: dict[str, float],
+        ticker_to_asset_class: dict[str, str],
+    ) -> dict[str, float]:
+        """Allocation by asset class of the invested part of the portfolio.
 
-        return max_drift
+        Cash is left out and the rest is scaled to 100%. Drift is about the
+        mix of what is invested; cash waiting to be invested is a separate
+        reason to trade and would otherwise swamp it.
+        """
+        invested = {
+            t: w for t, w in current_weights.items() if t != "_CASH" and w > 0
+        }
+        total = sum(invested.values())
+        allocation: dict[str, float] = {}
+        if total <= 0:
+            return allocation
+        for ticker, weight in invested.items():
+            asset_class = ticker_to_asset_class.get(ticker, "unknown")
+            allocation[asset_class] = allocation.get(asset_class, 0.0) + weight / total
+        return allocation
 
     def run(
         self,
@@ -532,11 +566,14 @@ class RebalancingEngine:
         if target_cash > 1e-6:
             target_allocation["cash"] = target_cash
 
-        # Calculate drift
-        drift = self.calculate_drift(current_allocation, constraints.asset_class_targets)
-
-        # Should we rebalance?
-        should_rebalance = drift >= self.rebalance_threshold and not optimization_failed
+        # Drift of the invested holdings from the target mix
+        invested_allocation = self._invested_allocation(current_weights, ticker_to_ac)
+        drift = (
+            self.calculate_drift(invested_allocation, constraints.asset_class_targets)
+            if invested_allocation
+            else 0.0
+        )
+        idle_cash_weight = current_weights.get("_CASH", 0.0)
 
         if optimization_failed:
             projected_metrics = dict(current_metrics)
@@ -567,6 +604,24 @@ class RebalancingEngine:
 
         # Calculate costs
         trade_costs, total_cost = self.cost_model.calculate_total_costs(trades)
+
+        # Should we rebalance? Either the invested mix has drifted or there
+        # is cash to put to work, and in both cases only if the optimizer
+        # found trades worth making.
+        rebalance_reasons: list[str] = []
+        if drift >= self.rebalance_threshold:
+            rebalance_reasons.append(
+                f"Invested holdings have drifted {drift:.1%} from the target "
+                f"allocation (threshold {self.rebalance_threshold:.1%})."
+            )
+        if idle_cash_weight >= self.cash_threshold:
+            rebalance_reasons.append(
+                f"{idle_cash_weight:.1%} of the portfolio is uninvested cash "
+                f"(threshold {self.cash_threshold:.1%})."
+            )
+        should_rebalance = (
+            bool(rebalance_reasons) and bool(trades) and not optimization_failed
+        )
 
         # Gains realized by the proposed sales, and the tax they would incur
         realized_gains = 0.0
@@ -606,6 +661,10 @@ class RebalancingEngine:
             realized_gains=realized_gains,
             estimated_tax=estimated_tax,
             backtest=backtest,
+            rebalance_threshold=self.rebalance_threshold,
+            idle_cash_weight=idle_cash_weight,
+            cash_threshold=self.cash_threshold,
+            rebalance_reasons=rebalance_reasons,
         )
 
 

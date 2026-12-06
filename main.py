@@ -263,7 +263,19 @@ Examples:
         "--rebalance-threshold",
         type=float,
         default=0.05,
-        help="Minimum drift to trigger rebalancing (default: 0.05)",
+        help=(
+            "Minimum drift of the invested holdings from the target "
+            "allocation that triggers rebalancing (default: 0.05)"
+        ),
+    )
+    parser.add_argument(
+        "--cash-threshold",
+        type=float,
+        default=0.02,
+        help=(
+            "Minimum share of the portfolio in uninvested cash that triggers "
+            "investing it (default: 0.02)"
+        ),
     )
 
     # Constraint parameters
@@ -364,6 +376,7 @@ def main() -> int:
             lookback_years=args.lookback_years,
             risk_free_rate=args.risk_free_rate,
             rebalance_threshold=args.rebalance_threshold,
+            cash_threshold=args.cash_threshold,
             commission_per_trade=args.commission_per_trade,
             spread_bps=args.spread_bps,
             min_trade_value=args.min_trade_value,

@@ -132,7 +132,8 @@ Every run includes a walk-forward backtest. The strategy is re-optimized at each
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--rebalance-threshold` | 0.05 | Minimum drift to trigger rebalancing |
+| `--rebalance-threshold` | 0.05 | Minimum drift that triggers rebalancing. Drift is the largest gap between the asset class mix of the invested holdings (cash excluded) and the target mix |
+| `--cash-threshold` | 0.02 | Minimum share of the portfolio in uninvested cash that triggers investing it, independently of drift |
 | `--allocation-tolerance` | 0.05 | Allowed deviation from target allocation |
 | `--min-position-weight` | 0.0 | Minimum weight of any position held. Positions that would be smaller are dropped and the rest re-optimized |
 | `--max-position-weight` | 0.25 | Maximum weight for any position. Needs enough ETFs per asset class to reach each target (e.g. at least 4 equity ETFs for 80% equity) |
