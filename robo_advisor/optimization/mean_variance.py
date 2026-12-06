@@ -1,11 +1,9 @@
 """Mean-Variance (Markowitz) portfolio optimization."""
 
 import numpy as np
-import pandas as pd
 from scipy.optimize import minimize
 
-from robo_advisor.models.constraints import AllocationConstraints
-from robo_advisor.optimization.base import BaseOptimizer, OptimizationResult
+from robo_advisor.optimization.base import BaseOptimizer, OptimizationProblem
 
 
 class MeanVarianceOptimizer(BaseOptimizer):
@@ -54,80 +52,42 @@ class MeanVarianceOptimizer(BaseOptimizer):
         self.risk_aversion = risk_aversion
         self.mode = mode
 
-    def optimize(
-        self,
-        returns: pd.DataFrame,
-        constraints: AllocationConstraints,
-        ticker_to_asset_class: dict[str, str],
-    ) -> OptimizationResult:
-        """Optimize portfolio using Mean-Variance optimization.
+    def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
+        """Solve the Mean-Variance problem.
 
         Args:
-            returns: DataFrame of asset returns (dates x tickers).
-            constraints: Allocation constraints to satisfy.
-            ticker_to_asset_class: Mapping of ticker to asset class.
+            problem: Estimates, bounds and asset class limits.
 
         Returns:
-            OptimizationResult with optimal weights.
+            Tuple of (weights or None, message).
         """
-        tickers = [t for t in returns.columns if constraints.is_ticker_allowed(t)]
-        n_assets = len(tickers)
-
-        if n_assets == 0:
-            return OptimizationResult(
-                weights={},
-                expected_return=0.0,
-                expected_volatility=0.0,
-                sharpe_ratio=0.0,
-                success=False,
-                message="No assets available for optimization",
-            )
-
-        # Calculate annualized statistics
-        filtered_returns = returns[tickers]
-        exp_returns = self._expected_returns(filtered_returns).values
-        cov_matrix = self._covariance(filtered_returns).values
+        exp_returns = problem.expected_returns
+        cov_matrix = problem.covariance
+        n_assets = problem.n_assets
 
         # Initial weights (equal weight)
         x0 = np.ones(n_assets) / n_assets
 
-        # Build constraints
-        scipy_constraints = []
-
         # Weights sum to 1
-        scipy_constraints.append({"type": "eq", "fun": lambda w: np.sum(w) - 1.0})
+        scipy_constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
 
         # Asset class constraints
-        asset_classes = list(constraints.asset_class_targets.keys())
-        if asset_classes:
-            ac_matrix = self._build_asset_class_matrix(
-                tickers, ticker_to_asset_class, asset_classes
+        for i in range(len(problem.asset_classes)):
+            row = problem.class_matrix[i]
+            scipy_constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda w, row=row, lb=problem.class_lower[i]: row @ w - lb,
+                }
+            )
+            scipy_constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda w, row=row, ub=problem.class_upper[i]: ub - row @ w,
+                }
             )
 
-            for i, ac in enumerate(asset_classes):
-                min_bound, max_bound = constraints.get_asset_class_bounds(ac)
-
-                # Min constraint: sum of weights in asset class >= min_bound
-                scipy_constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda w, idx=i, lb=min_bound: (ac_matrix[idx] @ w)
-                        - lb,
-                    }
-                )
-
-                # Max constraint: sum of weights in asset class <= max_bound
-                scipy_constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda w, idx=i, ub=max_bound: ub
-                        - (ac_matrix[idx] @ w),
-                    }
-                )
-
-        # Position bounds
-        min_weight, max_weight = constraints.get_position_bounds()
-        bounds = [(min_weight, max_weight) for _ in range(n_assets)]
+        bounds = list(zip(problem.lower, problem.upper))
 
         # Objective function
         if self.mode == "max_sharpe":
@@ -149,7 +109,6 @@ class MeanVarianceOptimizer(BaseOptimizer):
                 utility = port_return - 0.5 * self.risk_aversion * port_var
                 return -utility
 
-        # Run optimization
         result = minimize(
             objective,
             x0,
@@ -160,37 +119,6 @@ class MeanVarianceOptimizer(BaseOptimizer):
         )
 
         if not result.success:
-            return OptimizationResult(
-                weights={},
-                expected_return=0.0,
-                expected_volatility=0.0,
-                sharpe_ratio=0.0,
-                success=False,
-                message=f"Optimization failed: {result.message}",
-            )
+            return None, f"Optimization failed: {result.message}"
 
-        # Extract optimal weights
-        optimal_weights = result.x
-
-        # Clean up tiny weights (numerical noise)
-        optimal_weights[optimal_weights < 1e-6] = 0.0
-        optimal_weights = optimal_weights / optimal_weights.sum()
-
-        # Calculate final portfolio statistics
-        port_return, port_vol, sharpe = self._calculate_portfolio_stats(
-            optimal_weights, exp_returns, cov_matrix
-        )
-
-        weights_dict = {t: float(w) for t, w in zip(tickers, optimal_weights)}
-
-        return OptimizationResult(
-            weights=weights_dict,
-            expected_return=port_return,
-            expected_volatility=port_vol,
-            sharpe_ratio=sharpe,
-            success=True,
-            message=f"Mean-Variance optimization ({self.mode}) converged",
-        )
-
-
-
+        return result.x, f"Mean-Variance optimization ({self.mode}) converged"

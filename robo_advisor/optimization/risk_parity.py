@@ -1,11 +1,9 @@
 """Risk Parity portfolio optimization."""
 
 import numpy as np
-import pandas as pd
 from scipy.optimize import minimize
 
-from robo_advisor.models.constraints import AllocationConstraints
-from robo_advisor.optimization.base import BaseOptimizer, OptimizationResult
+from robo_advisor.optimization.base import BaseOptimizer, OptimizationProblem
 
 
 class RiskParityOptimizer(BaseOptimizer):
@@ -104,85 +102,46 @@ class RiskParityOptimizer(BaseOptimizer):
         # Sum of squared deviations from target
         return np.sum((rc - target_rc) ** 2)
 
-    def optimize(
-        self,
-        returns: pd.DataFrame,
-        constraints: AllocationConstraints,
-        ticker_to_asset_class: dict[str, str],
-    ) -> OptimizationResult:
-        """Optimize portfolio using Risk Parity.
+    def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
+        """Solve the risk parity problem.
 
         Args:
-            returns: DataFrame of asset returns (dates x tickers).
-            constraints: Allocation constraints to satisfy.
-            ticker_to_asset_class: Mapping of ticker to asset class.
+            problem: Estimates, bounds and asset class limits.
 
         Returns:
-            OptimizationResult with optimal weights.
+            Tuple of (weights or None, message).
         """
-        tickers = [t for t in returns.columns if constraints.is_ticker_allowed(t)]
-        n_assets = len(tickers)
-
-        if n_assets == 0:
-            return OptimizationResult(
-                weights={},
-                expected_return=0.0,
-                expected_volatility=0.0,
-                sharpe_ratio=0.0,
-                success=False,
-                message="No assets available for optimization",
-            )
-
-        # Calculate annualized statistics
-        filtered_returns = returns[tickers]
-        exp_returns = self._expected_returns(filtered_returns).values
-        cov_matrix = self._covariance(filtered_returns).values
+        cov_matrix = problem.covariance
+        n_assets = problem.n_assets
 
         # Initial weights (equal weight)
         x0 = np.ones(n_assets) / n_assets
 
-        # Build constraints
-        scipy_constraints = []
-
         # Weights sum to 1
-        scipy_constraints.append({"type": "eq", "fun": lambda w: np.sum(w) - 1.0})
+        scipy_constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
 
         # Asset class constraints
-        asset_classes = list(constraints.asset_class_targets.keys())
-        if asset_classes:
-            ac_matrix = self._build_asset_class_matrix(
-                tickers, ticker_to_asset_class, asset_classes
+        for i in range(len(problem.asset_classes)):
+            row = problem.class_matrix[i]
+            scipy_constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda w, row=row, lb=problem.class_lower[i]: row @ w - lb,
+                }
+            )
+            scipy_constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda w, row=row, ub=problem.class_upper[i]: ub - row @ w,
+                }
             )
 
-            for i, ac in enumerate(asset_classes):
-                min_bound, max_bound = constraints.get_asset_class_bounds(ac)
-
-                scipy_constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda w, idx=i, lb=min_bound: (ac_matrix[idx] @ w)
-                        - lb,
-                    }
-                )
-
-                scipy_constraints.append(
-                    {
-                        "type": "ineq",
-                        "fun": lambda w, idx=i, ub=max_bound: ub
-                        - (ac_matrix[idx] @ w),
-                    }
-                )
-
-        # Position bounds
-        min_weight, max_weight = constraints.get_position_bounds()
         # For risk parity, we typically want positive weights
-        bounds = [(max(min_weight, 0.001), max_weight) for _ in range(n_assets)]
+        bounds = [(max(lb, 0.001), ub) for lb, ub in zip(problem.lower, problem.upper)]
 
-        # Objective function
         def objective(w: np.ndarray) -> float:
             return self._risk_parity_objective(w, cov_matrix)
 
-        # Run optimization
         result = minimize(
             objective,
             x0,
@@ -193,51 +152,13 @@ class RiskParityOptimizer(BaseOptimizer):
         )
 
         if not result.success:
-            return OptimizationResult(
-                weights={},
-                expected_return=0.0,
-                expected_volatility=0.0,
-                sharpe_ratio=0.0,
-                success=False,
-                message=f"Optimization failed: {result.message}",
-            )
+            return None, f"Optimization failed: {result.message}"
 
-        optimal_weights = result.x
-
-        # Apply target volatility scaling if specified
-        if self.target_volatility is not None:
-            current_vol = np.sqrt(optimal_weights @ cov_matrix @ optimal_weights)
-            if current_vol > 0:
-                scale = self.target_volatility / current_vol
-                # Note: This scaling would typically involve leverage
-                # For now, we just report the unlevered weights
-                # but calculate stats as if scaled
-
-        # Clean up tiny weights
-        optimal_weights[optimal_weights < 1e-6] = 0.0
-        if optimal_weights.sum() > 0:
-            optimal_weights = optimal_weights / optimal_weights.sum()
-
-        # Calculate final portfolio statistics
-        port_return, port_vol, sharpe = self._calculate_portfolio_stats(
-            optimal_weights, exp_returns, cov_matrix
-        )
-
-        weights_dict = {t: float(w) for t, w in zip(tickers, optimal_weights)}
-
-        # Calculate risk contributions for reporting
-        rc = self._risk_contribution(optimal_weights, cov_matrix)
+        weights = result.x
+        rc = self._risk_contribution(weights, cov_matrix)
         rc_pct = rc / rc.sum() if rc.sum() > 0 else rc
 
-        return OptimizationResult(
-            weights=weights_dict,
-            expected_return=port_return,
-            expected_volatility=port_vol,
-            sharpe_ratio=sharpe,
-            success=True,
-            message=f"Risk Parity optimization converged. "
-            f"Risk contribution range: {rc_pct.min():.2%} - {rc_pct.max():.2%}",
+        return weights, (
+            f"Risk Parity optimization converged. "
+            f"Risk contribution range: {rc_pct.min():.2%} - {rc_pct.max():.2%}"
         )
-
-
-

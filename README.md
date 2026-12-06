@@ -116,8 +116,12 @@ python main.py \
 |----------|---------|-------------|
 | `--rebalance-threshold` | 0.05 | Minimum drift to trigger rebalancing |
 | `--allocation-tolerance` | 0.05 | Allowed deviation from target allocation |
-| `--min-position-weight` | 0.0 | Minimum weight for any position |
-| `--max-position-weight` | 1.0 | Maximum weight for any position |
+| `--min-position-weight` | 0.0 | Minimum weight of any position held. Positions that would be smaller are dropped and the rest re-optimized |
+| `--max-position-weight` | 0.25 | Maximum weight for any position. Needs enough ETFs per asset class to reach each target (e.g. at least 4 equity ETFs for 80% equity) |
+| `--min-positions` | 1 | Minimum number of positions to hold |
+| `--max-positions` | unlimited | Maximum number of positions. The smallest are dropped until the limit is met |
+| `--require` | none | Comma-separated tickers that must be held |
+| `--exclude` | none | Comma-separated tickers that must not be held |
 
 #### Output
 

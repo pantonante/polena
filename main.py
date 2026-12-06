@@ -20,6 +20,11 @@ from robo_advisor.models.portfolio import Portfolio
 from robo_advisor.report import ReportGenerator
 
 
+def parse_ticker_list(value: str) -> set[str]:
+    """Parse a comma-separated list of tickers."""
+    return {t.strip().upper() for t in value.split(",") if t.strip()}
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
@@ -216,13 +221,42 @@ Examples:
         "--min-position-weight",
         type=float,
         default=0.0,
-        help="Minimum weight for any position (default: 0.0)",
+        help=(
+            "Minimum weight of any position held; smaller positions are "
+            "dropped (default: 0.0)"
+        ),
     )
     parser.add_argument(
         "--max-position-weight",
         type=float,
-        default=1.0,
-        help="Maximum weight for any position (default: 1.0)",
+        default=0.25,
+        help="Maximum weight for any position (default: 0.25)",
+    )
+    parser.add_argument(
+        "--min-positions",
+        type=int,
+        default=1,
+        help="Minimum number of positions to hold (default: 1)",
+    )
+    parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=None,
+        help="Maximum number of positions to hold (default: unlimited)",
+    )
+    parser.add_argument(
+        "--require",
+        type=parse_ticker_list,
+        default=set(),
+        metavar="TICKERS",
+        help="Comma-separated tickers that must be held (e.g. 'VTI,BND')",
+    )
+    parser.add_argument(
+        "--exclude",
+        type=parse_ticker_list,
+        default=set(),
+        metavar="TICKERS",
+        help="Comma-separated tickers that must not be held",
     )
 
     # Output format (terminal only; report files are always written to output/)
@@ -263,6 +297,10 @@ def main() -> int:
             tolerance=args.allocation_tolerance,
             min_weight=args.min_position_weight,
             max_weight=args.max_position_weight,
+            min_positions=args.min_positions,
+            max_positions=args.max_positions,
+            excluded_tickers=args.exclude,
+            required_tickers=args.require,
         )
 
         # Create engine

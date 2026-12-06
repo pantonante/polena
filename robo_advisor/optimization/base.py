@@ -14,6 +14,11 @@ from robo_advisor.models.constraints import AllocationConstraints
 
 RETURN_ESTIMATORS = ("shrunk", "historical")
 
+# Weights below this are numerical noise and are treated as zero.
+WEIGHT_EPSILON = 1e-6
+# Floor applied to required tickers when no minimum position weight is set.
+REQUIRED_TICKER_MIN_WEIGHT = 0.01
+
 
 @dataclass
 class OptimizationResult:
@@ -35,6 +40,40 @@ class OptimizationResult:
     sharpe_ratio: float
     success: bool = True
     message: str = ""
+
+
+@dataclass
+class OptimizationProblem:
+    """Everything a solver needs for one optimization.
+
+    Attributes:
+        tickers: Candidate tickers, in the order used by every array below.
+        returns: Daily returns for the candidates (dates x tickers).
+        expected_returns: Annualized expected return per ticker.
+        covariance: Annualized covariance matrix.
+        lower: Minimum weight per ticker.
+        upper: Maximum weight per ticker.
+        asset_classes: Asset classes that have an allocation target.
+        class_matrix: class_matrix[i, j] is 1 if ticker j is in class i.
+        class_lower: Minimum total weight per asset class.
+        class_upper: Maximum total weight per asset class.
+    """
+
+    tickers: list[str]
+    returns: pd.DataFrame
+    expected_returns: np.ndarray
+    covariance: np.ndarray
+    lower: np.ndarray
+    upper: np.ndarray
+    asset_classes: list[str]
+    class_matrix: np.ndarray
+    class_lower: np.ndarray
+    class_upper: np.ndarray
+
+    @property
+    def n_assets(self) -> int:
+        """Number of candidate tickers."""
+        return len(self.tickers)
 
 
 class BaseOptimizer(ABC):
@@ -78,7 +117,6 @@ class BaseOptimizer(ABC):
         self.prior_sharpe = prior_sharpe
         self.prior_years = prior_years
 
-    @abstractmethod
     def optimize(
         self,
         returns: pd.DataFrame,
@@ -86,6 +124,12 @@ class BaseOptimizer(ABC):
         ticker_to_asset_class: dict[str, str],
     ) -> OptimizationResult:
         """Optimize portfolio weights.
+
+        Solves the strategy's problem, then enforces the constraints a single
+        convex solve cannot express: a position is either absent or at least
+        ``min_position_weight``, and at most ``max_positions`` are held.
+        Positions that break those rules are removed one at a time, smallest
+        first, and the problem is solved again without them.
 
         Args:
             returns: DataFrame of asset returns (dates x tickers).
@@ -95,7 +139,189 @@ class BaseOptimizer(ABC):
         Returns:
             OptimizationResult with optimal weights.
         """
-        pass
+        candidates = [t for t in returns.columns if constraints.is_ticker_allowed(t)]
+        if not candidates:
+            return self._failure("No assets available for optimization")
+
+        missing = sorted(constraints.required_tickers - set(candidates))
+        if missing:
+            return self._failure(
+                f"Required tickers cannot be optimized: {', '.join(missing)}. "
+                "They are excluded, missing from the universe, or lack history."
+            )
+
+        dropped: list[str] = []
+        while True:
+            problem = self._build_problem(
+                returns[candidates], constraints, ticker_to_asset_class
+            )
+            infeasible = self._check_feasible(problem, constraints)
+            if infeasible:
+                return self._failure(infeasible)
+
+            weights, message = self._solve(problem)
+            if weights is None:
+                return self._failure(message)
+
+            weights = np.where(weights < WEIGHT_EPSILON, 0.0, weights)
+            weights = weights / weights.sum()
+
+            drop = self._position_to_drop(problem, weights, constraints)
+            if drop is None:
+                break
+            dropped.append(drop)
+            candidates.remove(drop)
+
+        port_return, port_vol, sharpe = self._calculate_portfolio_stats(
+            weights, problem.expected_returns, problem.covariance
+        )
+        result_weights = {t: float(w) for t, w in zip(problem.tickers, weights)}
+        result_weights.update({t: 0.0 for t in dropped})
+
+        return OptimizationResult(
+            weights=result_weights,
+            expected_return=port_return,
+            expected_volatility=port_vol,
+            sharpe_ratio=sharpe,
+            success=True,
+            message=message,
+        )
+
+    @abstractmethod
+    def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
+        """Solve one optimization problem.
+
+        Args:
+            problem: Estimates, bounds and asset class limits.
+
+        Returns:
+            Tuple of (weights, message). Weights are None if no solution was
+            found, in which case the message says why.
+        """
+
+    @staticmethod
+    def _failure(message: str) -> OptimizationResult:
+        """Build the result for an optimization that produced no portfolio."""
+        return OptimizationResult(
+            weights={},
+            expected_return=0.0,
+            expected_volatility=0.0,
+            sharpe_ratio=0.0,
+            success=False,
+            message=message,
+        )
+
+    def _build_problem(
+        self,
+        returns: pd.DataFrame,
+        constraints: AllocationConstraints,
+        ticker_to_asset_class: dict[str, str],
+    ) -> OptimizationProblem:
+        """Estimate inputs and translate the constraints into bounds."""
+        tickers = list(returns.columns)
+        n_assets = len(tickers)
+
+        min_weight, max_weight = constraints.get_position_bounds()
+        # A cap below 1 / (k - 1) forces at least k positions to be held.
+        if constraints.min_positions > 1:
+            max_weight = min(max_weight, 0.999 / (constraints.min_positions - 1))
+
+        # Only required tickers have a floor. For the others the minimum
+        # position size is enforced by dropping positions that fall below it.
+        required_floor = max(min_weight, REQUIRED_TICKER_MIN_WEIGHT)
+        lower = np.array(
+            [required_floor if t in constraints.required_tickers else 0.0 for t in tickers]
+        )
+        upper = np.full(n_assets, max_weight)
+
+        asset_classes = list(constraints.asset_class_targets.keys())
+        class_matrix = self._build_asset_class_matrix(
+            tickers, ticker_to_asset_class, asset_classes
+        )
+        bounds = [constraints.get_asset_class_bounds(ac) for ac in asset_classes]
+
+        return OptimizationProblem(
+            tickers=tickers,
+            returns=returns,
+            expected_returns=self._expected_returns(returns).to_numpy(),
+            covariance=self._covariance(returns).to_numpy(),
+            lower=lower,
+            upper=upper,
+            asset_classes=asset_classes,
+            class_matrix=class_matrix,
+            class_lower=np.array([b[0] for b in bounds]),
+            class_upper=np.array([b[1] for b in bounds]),
+        )
+
+    @staticmethod
+    def _check_feasible(
+        problem: OptimizationProblem, constraints: AllocationConstraints
+    ) -> str | None:
+        """Explain why the constraints cannot be met, or return None."""
+        n_assets = problem.n_assets
+        cap = float(problem.upper.max())
+
+        if n_assets < constraints.min_positions:
+            return (
+                f"Only {n_assets} ETFs are available but min_positions is "
+                f"{constraints.min_positions}."
+            )
+        if problem.upper.sum() < 1.0 - 1e-9:
+            return (
+                f"{n_assets} ETFs capped at {cap:.1%} each cannot add up to 100%. "
+                "Raise --max-position-weight or add ETFs to the universe."
+            )
+        if problem.lower.sum() > 1.0 + 1e-9:
+            return "The minimum weights of the required tickers exceed 100%."
+
+        for i, asset_class in enumerate(problem.asset_classes):
+            members = problem.class_matrix[i] > 0
+            capacity = float(problem.upper[members].sum())
+            if capacity < problem.class_lower[i] - 1e-9:
+                return (
+                    f"Asset class '{asset_class}' needs at least "
+                    f"{problem.class_lower[i]:.1%} but its {int(members.sum())} "
+                    f"ETFs capped at {cap:.1%} each can hold at most "
+                    f"{capacity:.1%}. Add ETFs in that class, raise "
+                    "--max-position-weight or widen --allocation-tolerance."
+                )
+            floor = float(problem.lower[members].sum())
+            if floor > problem.class_upper[i] + 1e-9:
+                return (
+                    f"Required tickers in asset class '{asset_class}' need "
+                    f"{floor:.1%}, above its maximum of {problem.class_upper[i]:.1%}."
+                )
+        return None
+
+    @staticmethod
+    def _position_to_drop(
+        problem: OptimizationProblem,
+        weights: np.ndarray,
+        constraints: AllocationConstraints,
+    ) -> str | None:
+        """Pick the next position to remove, or None if the rules are met."""
+        held = weights > 0
+        too_small = held & (weights < constraints.min_position_weight - 1e-9)
+        too_many = (
+            constraints.max_positions is not None
+            and int(held.sum()) > constraints.max_positions
+        )
+        if not too_small.any() and not too_many:
+            return None
+
+        # Never remove a required ticker, or the last ETF an asset class
+        # needs to reach its minimum.
+        protected = np.array([t in constraints.required_tickers for t in problem.tickers])
+        for i in range(len(problem.asset_classes)):
+            members = problem.class_matrix[i] > 0
+            if problem.class_lower[i] > 0 and int(members.sum()) == 1:
+                protected |= members
+
+        pool = (too_small if too_small.any() else held) & ~protected
+        if not pool.any():
+            return None
+        smallest = int(np.argmin(np.where(pool, weights, np.inf)))
+        return problem.tickers[smallest]
 
     def _daily_covariance(self, returns: pd.DataFrame) -> pd.DataFrame:
         """Estimate the daily covariance matrix."""
