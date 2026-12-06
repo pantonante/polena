@@ -39,6 +39,21 @@ uv sync
 
 ## Quick Start
 
+With [just](https://github.com/casey/just):
+
+```bash
+just web            # the web app, on data/portfolio.json and data/etfs.json
+just sample         # the CLI on the sample portfolio
+just rebalance      # the CLI on your data (mean-variance); also risk-parity, min-cvar
+just compare        # all three strategies, one after the other
+just allocation="equity:0.6,bond:0.4" risk-parity --target-volatility 0.12
+just test
+```
+
+`just --list` shows every recipe. Extra flags after a recipe go to the command.
+
+Without it:
+
 ```bash
 # Basic rebalancing with 80% equity, 20% bonds
 python main.py \
@@ -46,6 +61,124 @@ python main.py \
   --etfs data/sample_etfs.json \
   --allocation "equity:0.8,bond:0.2"
 ```
+
+## Web App
+
+For periodic rebalancing there is a local web app. Each rebalance is a
+**plan** that goes from market research to an order list, one step at a time,
+with Claude Code doing the research and you deciding at every step.
+
+```bash
+just web      # or: uv run polena-web --portfolio data/portfolio.json
+```
+
+It opens at http://127.0.0.1:8377 and is reachable from this machine only.
+The band at the top shows when the next rebalance is due; **History** lists
+every recorded plan with the orders that were placed.
+
+### A plan, step by step
+
+Each step ends with a *Next* button. Every choice is saved as you make it, so
+you can close the page and resume the plan later from **Plans**.
+
+1. **Research.** Claude Code runs the deep-research skill (and any other
+   installed skills you add) on the macro picture and market trends, starting
+   from Polena's own signals. It writes a report and proposes one or two
+   **core** ideas (the broad base, covering the target asset classes) and up
+   to six **tilts** (smaller positions on a trend), each with a thesis, risks,
+   a confidence and sources. Takes 10 to 30 minutes.
+2. **Ideas.** Mark each idea selected, undecided or rejected and leave a note
+   for Claude on any idea or on the whole list. *Revise the ideas with my
+   notes* sends them back to Claude, which keeps your decisions on the ideas
+   that stay. *Next* asks Claude for ETFs.
+3. **ETFs.** While Claude works, the page shows its live log. For each
+   selected idea it proposes up to five US-listed ETFs with different
+   exposures, each with its reason. Every proposed ETF starts ticked: it is a
+   candidate, and the optimizer decides how much of each to hold, including
+   none. Untick the ones you do not want held. Polena adds fund facts (fee,
+   size, daily trading, history) and a score, and flags two ETFs of an idea
+   that move almost alike: above the duplicate cut-off (0.95) the optimizer
+   keeps only one of them. Set each idea's weight limits (for example at most
+   5% for a tilt). If you change your ideas or notes later, *Ask Claude
+   again* refreshes the list and keeps your ticks.
+4. **Parameters.** Holdings and cash, the target allocation, the strategy and
+   every optimization parameter the command line accepts. Each idea becomes a
+   **sleeve**; problems that would make the optimization impossible (an asset
+   class with no ETF, limits that cannot add up) are listed before you run it.
+5. **Allocation.** *Optimize* runs the engine on the ticked ETFs only: the
+   verdict (rebalance, hold or no recommendation), the proposed portfolio by
+   ETF and sleeve, risk and return against the current portfolio, and the
+   out-of-sample backtest. *Ask Claude to assess* gets a second opinion
+   before you trade: Claude reads the whole plan (research, ideas and notes,
+   ETFs with their facts, parameters) with this allocation, its risk figures
+   and backtest, and answers with a verdict (sound, worth adjusting,
+   rethink), what holds up, and concerns ranked by severity, each linking to
+   the step where you would change it. Nothing in the plan changes; a new
+   allocation marks the assessment as being of an earlier one.
+6. **Orders.** Buy and sell: tick each order once it is filled, correcting
+   shares or price if they differed, then *Record session*. Recording rewrites
+   the portfolio file with the new holdings, cost basis and cash, and closes
+   the plan.
+
+Editing an earlier step moves the plan back to it: later results stay visible
+but must be redone (for example, a changed note makes Claude's ETFs stale).
+*New plan from the latest research* starts a plan from the research of the
+last 15 days without running Claude again.
+
+### Where things are saved
+
+```
+data/
+├── polena_state.json     # last parameters, open order list, history (--state)
+├── polena_cache.json     # signals, fund facts, skill list: reused for 15 days
+└── plans/<date-time>/    # one folder per plan (--plans)
+    ├── plan.json         # every step's choices and results
+    ├── etfs.json         # the ETF list the optimizer used
+    ├── research/         # Claude's research run: context.json, report, notes, events.jsonl
+    ├── etfs/             # Claude's ETF run, same layout
+    └── review/           # Claude's assessment of the allocation, same layout
+```
+
+The `--etfs` file is not used by the plans; the command line keeps using it.
+
+### Claude Code under the hood
+
+Polena calls the `claude` command line (Claude Code, signed in) headless, with
+three skills bundled in `robo_advisor/research/claude_plugin/`: `polena:ideas`
+for the research, `polena:etfs` for the ETFs and `polena:review` for the
+assessment of an allocation. Each run reads a context file Polena writes in
+the run's folder: the signals, the target allocation, the tickers you hold
+(no amounts), and your ideas, decisions and notes. The assessment also reads
+the allocation, with weights, trades and costs as fractions of the portfolio
+and its size only as a band ("under $25k"). Each answer is checked against a
+JSON schema.
+
+- Claude may search the web, start research subagents and write inside the
+  run's folder. It cannot run commands or write anywhere else; anything else
+  is refused, because nobody is there to approve it.
+- The page shows what the researchers are doing while they work, and *Stop*
+  ends the run. One Claude run at a time.
+- Each run stops at the spending cap you set (default $10, as Claude Code
+  counts usage; on a subscription it counts against your usage limits).
+- "Also use these skills" searches the skills installed in Claude Code; those
+  about markets (for example from
+  [claude-trading-skills](https://github.com/tradermonty/claude-trading-skills))
+  are suggested.
+- Use `--claude` to point Polena at another `claude` binary.
+
+Polena's own signals: a macro regime read from six ETF ratios (equal-weight
+against cap-weight, long against short Treasuries, high-yield against
+investment-grade, small against large caps, stocks against bonds,
+discretionary against staples), and a scan of 35 themes, each measured by one
+ETF over one, three and six months. Both describe the past year and are not
+forecasts; the regime method is adapted from the macro-regime-detector skill
+in claude-trading-skills.
+
+A **sleeve** is a group of ETFs with a minimum and a maximum on their combined
+weight. Sleeves sit across asset classes, may overlap, and are enforced by
+every optimizer alongside the asset class targets. Two correlated ETFs in
+different sleeves are both kept. Within one sleeve, a near-duplicate is still
+dropped.
 
 ## Usage
 
@@ -141,6 +274,8 @@ Every run includes a walk-forward backtest. The strategy is re-optimized at each
 | `--max-positions` | unlimited | Maximum number of positions. The smallest are dropped until the limit is met |
 | `--require` | none | Comma-separated tickers that must be held |
 | `--exclude` | none | Comma-separated tickers that must not be held |
+| `--report-dir` | output | Folder for `report_MM_YYYY.json` and `.md`; a later run in the same month replaces them |
+| `--sleeves` | none | JSON file of sleeves, e.g. `[{"name": "Japan", "tickers": ["EWJ"], "min": 0, "max": 0.05}]`. Each bounds the combined weight of its ETFs; the tickers must also be in `--etfs` |
 
 #### Output
 
@@ -276,6 +411,8 @@ robo_advisor/
 ├── analytics/        # Risk metrics, returns, shrinkage estimators, duplicate detection
 ├── optimization/     # Portfolio optimizers (convex programs solved with cvxpy)
 ├── costs/            # Transaction cost modeling and whole-share trade sizing
+├── research/         # Signals, ETF scoring and the Claude Code runner and skills
+├── web/              # Local web app: plans from research to orders
 ├── backtest.py       # Walk-forward out-of-sample backtest
 ├── engine.py         # Orchestration engine
 └── report.py         # Report generation

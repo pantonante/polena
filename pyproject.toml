@@ -11,10 +11,13 @@ dependencies = [
     "scipy>=1.11.0",
     "cvxpy>=1.4.0",
     "rich>=13.7.0",
+    "fastapi>=0.165.2",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
 polena = "main:main"
+polena-web = "robo_advisor.web.app:main"
 
 [project.optional-dependencies]
 morningstar = [
@@ -30,6 +33,7 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]
 

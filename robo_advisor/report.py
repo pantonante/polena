@@ -81,6 +81,7 @@ class ReportGenerator:
             "allocation": {
                 "current_by_class": result.current_allocation_by_class,
                 "target_by_class": result.target_allocation_by_class,
+                "sleeves": result.sleeves,
             },
             "weights": {
                 "current": result.current_weights,

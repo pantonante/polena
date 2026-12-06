@@ -7,6 +7,7 @@ Minimum CVaR (Conditional Value at Risk).
 """
 
 import argparse
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from pathlib import Path
 from rich.console import Console
 
 from robo_advisor.engine import RebalancingEngine
-from robo_advisor.models.constraints import AllocationConstraints
+from robo_advisor.models.constraints import AllocationConstraints, Sleeve
 from robo_advisor.models.etf_universe import ETFUniverse
 from robo_advisor.models.portfolio import Portfolio
 from robo_advisor.report import ReportGenerator
@@ -320,6 +321,17 @@ Examples:
         help="Comma-separated tickers that must be held (e.g. 'VTI,BND')",
     )
     parser.add_argument(
+        "--sleeves",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help=(
+            "JSON file of sleeves: groups of ETFs with bounds on their combined "
+            'weight, e.g. [{"name": "Japan", "tickers": ["EWJ"], "min": 0.0, '
+            '"max": 0.05}]. Sleeve tickers must also be in --etfs.'
+        ),
+    )
+    parser.add_argument(
         "--exclude",
         type=parse_ticker_list,
         default=set(),
@@ -334,6 +346,12 @@ Examples:
         choices=["text", "json"],
         default="text",
         help="Terminal output format: text or json (default: text)",
+    )
+    parser.add_argument(
+        "--report-dir",
+        type=str,
+        default="output",
+        help="Folder for report_MM_YYYY.json and .md; a later run in the same month replaces them (default: output)",
     )
 
     return parser.parse_args()
@@ -359,6 +377,17 @@ def main() -> int:
             return 1
         etf_universe = ETFUniverse.from_json(etfs_path)
 
+        sleeves: list[Sleeve] = []
+        if args.sleeves:
+            sleeves_path = Path(args.sleeves)
+            if not sleeves_path.exists():
+                console.print(f"[red]Error: Sleeves file not found: {args.sleeves}[/red]")
+                return 1
+            raw_sleeves = json.loads(sleeves_path.read_text())
+            if isinstance(raw_sleeves, dict):
+                raw_sleeves = raw_sleeves.get("sleeves", [])
+            sleeves = [Sleeve.from_dict(item) for item in raw_sleeves]
+
         # Parse allocation constraints
         constraints = AllocationConstraints.from_allocation_string(
             args.allocation,
@@ -369,6 +398,7 @@ def main() -> int:
             max_positions=args.max_positions,
             excluded_tickers=args.exclude,
             required_tickers=args.require,
+            sleeves=sleeves,
         )
 
         # Create engine
@@ -426,10 +456,10 @@ def main() -> int:
             # JSON output to stdout
             print(output)
 
-        # Always write report_MM_YYYY.json and report_MM_YYYY.md to output/
+        # Always write report_MM_YYYY.json and report_MM_YYYY.md
         now = datetime.now()
         report_base = f"report_{now.month:02d}_{now.year}"
-        output_dir = Path("output")
+        output_dir = Path(args.report_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         json_output = report_generator.generate(result, output_format="json")
         md_output = report_generator.generate(result, output_format="markdown")
@@ -437,7 +467,7 @@ def main() -> int:
         (output_dir / f"{report_base}.md").write_text(md_output)
         if args.output == "text":
             console.print(
-                f"\n[dim]Reports saved to: output/{report_base}.json, output/{report_base}.md[/dim]"
+                f"\n[dim]Reports saved to: {output_dir / report_base}.json, {output_dir / report_base}.md[/dim]"
             )
 
         return 0

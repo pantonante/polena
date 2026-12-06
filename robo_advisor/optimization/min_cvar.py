@@ -148,11 +148,8 @@ class MinCVaROptimizer(BaseOptimizer):
                 >= self.min_expected_return
             )
 
-        # Asset class constraints
-        if problem.asset_classes:
-            class_weights = problem.class_matrix @ w
-            cvxpy_constraints.append(class_weights >= problem.class_lower)
-            cvxpy_constraints.append(class_weights <= problem.class_upper)
+        # Asset class and sleeve constraints
+        cvxpy_constraints.extend(self._group_constraints(problem, w))
 
         objective = cvar + trading_cost / np.sqrt(self.trading_days_per_year)
         cvxpy_problem = cp.Problem(cp.Minimize(objective), cvxpy_constraints)

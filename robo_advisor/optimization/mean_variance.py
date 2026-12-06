@@ -111,11 +111,8 @@ class MeanVarianceOptimizer(BaseOptimizer):
             cp.sum(y) == kappa,
             y >= problem.lower * kappa,
             y <= problem.upper * kappa,
+            *self._group_constraints(problem, y, kappa),
         ]
-        if problem.asset_classes:
-            class_totals = problem.class_matrix @ y
-            constraints.append(class_totals >= problem.class_lower * kappa)
-            constraints.append(class_totals <= problem.class_upper * kappa)
 
         variance = cp.quad_form(y, cp.psd_wrap(problem.covariance))
         if not self._run(cp.Problem(cp.Minimize(variance), constraints)):
@@ -135,11 +132,12 @@ class MeanVarianceOptimizer(BaseOptimizer):
         risk_aversion = self.risk_aversion if return_weight > 0 else 1.0
         w = cp.Variable(problem.n_assets)
 
-        constraints = [cp.sum(w) == 1, w >= problem.lower, w <= problem.upper]
-        if problem.asset_classes:
-            class_totals = problem.class_matrix @ w
-            constraints.append(class_totals >= problem.class_lower)
-            constraints.append(class_totals <= problem.class_upper)
+        constraints = [
+            cp.sum(w) == 1,
+            w >= problem.lower,
+            w <= problem.upper,
+            *self._group_constraints(problem, w),
+        ]
 
         variance = cp.quad_form(w, cp.psd_wrap(problem.covariance))
         utility = (

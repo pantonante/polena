@@ -126,10 +126,7 @@ class RiskParityOptimizer(BaseOptimizer):
         cvxpy_constraints = [y <= cp.multiply(problem.upper, total)]
         if problem.lower.any():
             cvxpy_constraints.append(y >= cp.multiply(problem.lower, total))
-        if problem.asset_classes:
-            class_totals = problem.class_matrix @ y
-            cvxpy_constraints.append(class_totals >= problem.class_lower * total)
-            cvxpy_constraints.append(class_totals <= problem.class_upper * total)
+        cvxpy_constraints.extend(self._group_constraints(problem, y, total))
 
         cvxpy_problem = cp.Problem(cp.Minimize(objective), cvxpy_constraints)
         try:

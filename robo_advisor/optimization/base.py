@@ -85,6 +85,10 @@ class OptimizationProblem:
         class_matrix: class_matrix[i, j] is 1 if ticker j is in class i.
         class_lower: Minimum total weight per asset class.
         class_upper: Maximum total weight per asset class.
+        sleeves: Names of the sleeves that have at least one candidate.
+        sleeve_matrix: sleeve_matrix[i, j] is 1 if ticker j is in sleeve i.
+        sleeve_lower: Minimum total weight per sleeve.
+        sleeve_upper: Maximum total weight per sleeve.
         current_weights: Current weight per ticker, or None to ignore the
             current portfolio.
         buy_cost: Annualized cost of buying, per unit of weight.
@@ -102,6 +106,10 @@ class OptimizationProblem:
     class_matrix: np.ndarray
     class_lower: np.ndarray
     class_upper: np.ndarray
+    sleeves: list[str] = field(default_factory=list)
+    sleeve_matrix: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)))
+    sleeve_lower: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    sleeve_upper: np.ndarray = field(default_factory=lambda: np.zeros(0))
     current_weights: np.ndarray | None = None
     buy_cost: np.ndarray | None = None
     sell_cost: np.ndarray | None = None
@@ -286,6 +294,17 @@ class BaseOptimizer(ABC):
         )
         bounds = [constraints.get_asset_class_bounds(ac) for ac in asset_classes]
 
+        # A sleeve none of whose ETFs can be optimized still matters when it
+        # has a minimum: it is kept so the feasibility check can explain it.
+        sleeves = [
+            s
+            for s in constraints.sleeves
+            if s.min_weight > 0 or s.tickers & set(tickers)
+        ]
+        sleeve_matrix = np.array(
+            [[1.0 if t in s.tickers else 0.0 for t in tickers] for s in sleeves]
+        ).reshape(len(sleeves), n_assets)
+
         current_weights = buy_cost = sell_cost = None
         if frictions is not None:
             horizon = max(frictions.horizon_years, 1e-9)
@@ -312,10 +331,44 @@ class BaseOptimizer(ABC):
             class_matrix=class_matrix,
             class_lower=np.array([b[0] for b in bounds]),
             class_upper=np.array([b[1] for b in bounds]),
+            sleeves=[s.name for s in sleeves],
+            sleeve_matrix=sleeve_matrix,
+            sleeve_lower=np.array([s.min_weight for s in sleeves]),
+            sleeve_upper=np.array([s.max_weight for s in sleeves]),
             current_weights=current_weights,
             buy_cost=buy_cost,
             sell_cost=sell_cost,
         )
+
+    @staticmethod
+    def _group_constraints(
+        problem: OptimizationProblem,
+        weights: cp.Expression,
+        scale: cp.Expression | float = 1.0,
+    ) -> list[cp.Constraint]:
+        """Asset class and sleeve bounds on ``weights``.
+
+        Args:
+            problem: Problem carrying the group matrices and bounds.
+            weights: cvxpy expression for the weights.
+            scale: Total of ``weights``, for solvers that work with scaled
+                weights; the bounds are multiplied by it, which keeps them
+                linear.
+
+        Returns:
+            List of cvxpy constraints.
+        """
+        constraints: list[cp.Constraint] = []
+        groups = [
+            (problem.asset_classes, problem.class_matrix, problem.class_lower, problem.class_upper),
+            (problem.sleeves, problem.sleeve_matrix, problem.sleeve_lower, problem.sleeve_upper),
+        ]
+        for names, matrix, lower, upper in groups:
+            if names:
+                totals = matrix @ weights
+                constraints.append(totals >= lower * scale)
+                constraints.append(totals <= upper * scale)
+        return constraints
 
     @staticmethod
     def _trading_cost(
@@ -378,6 +431,29 @@ class BaseOptimizer(ABC):
                     f"Required tickers in asset class '{asset_class}' need "
                     f"{floor:.1%}, above its maximum of {problem.class_upper[i]:.1%}."
                 )
+
+        for i, sleeve in enumerate(problem.sleeves):
+            members = problem.sleeve_matrix[i] > 0
+            capacity = float(problem.upper[members].sum())
+            if capacity < problem.sleeve_lower[i] - 1e-9:
+                if not members.any():
+                    return (
+                        f"Sleeve '{sleeve}' needs at least {problem.sleeve_lower[i]:.1%} "
+                        "but none of its ETFs can be optimized (they are excluded, "
+                        "lack history or are missing from the ETF list)."
+                    )
+                return (
+                    f"Sleeve '{sleeve}' needs at least {problem.sleeve_lower[i]:.1%} "
+                    f"but its {int(members.sum())} usable ETFs capped at {cap:.1%} "
+                    f"each can hold at most {capacity:.1%}. Add ETFs to the sleeve, "
+                    "lower its minimum or raise the largest position."
+                )
+            floor = float(problem.lower[members].sum())
+            if floor > problem.sleeve_upper[i] + 1e-9:
+                return (
+                    f"Required tickers in sleeve '{sleeve}' need {floor:.1%}, "
+                    f"above its maximum of {problem.sleeve_upper[i]:.1%}."
+                )
         return None
 
     @staticmethod
@@ -396,13 +472,18 @@ class BaseOptimizer(ABC):
         if not too_small.any() and not too_many:
             return None
 
-        # Never remove a required ticker, or the last ETF an asset class
-        # needs to reach its minimum.
+        # Never remove a required ticker, or the last ETF an asset class or
+        # a sleeve needs to reach its minimum.
         protected = np.array([t in constraints.required_tickers for t in problem.tickers])
-        for i in range(len(problem.asset_classes)):
-            members = problem.class_matrix[i] > 0
-            if problem.class_lower[i] > 0 and int(members.sum()) == 1:
-                protected |= members
+        groups = [
+            (problem.class_matrix, problem.class_lower),
+            (problem.sleeve_matrix, problem.sleeve_lower),
+        ]
+        for matrix, lower in groups:
+            for i in range(len(lower)):
+                members = (matrix[i] > 0) & (weights > 0)
+                if lower[i] > 0 and int(members.sum()) == 1:
+                    protected |= members
 
         pool = (too_small if too_small.any() else held) & ~protected
         if not pool.any():

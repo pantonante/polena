@@ -107,3 +107,34 @@ def returns() -> pd.DataFrame:
 @pytest.fixture
 def universe() -> ETFUniverse:
     return make_universe()
+
+
+class FakeMarket:
+    """Deterministic research prices and fund details for any ticker; counts calls."""
+
+    def __init__(self) -> None:
+        self.price_calls: list[list[str]] = []
+        self.info_calls: list[str] = []
+
+    def prices(self, tickers, years):
+        import zlib
+
+        self.price_calls.append(list(tickers))
+        days = int(years * 252)
+        index = pd.bdate_range(end="2026-12-04", periods=days)
+        data = {}
+        for ticker in tickers:
+            rng = np.random.default_rng(zlib.crc32(ticker.encode()))
+            drift = rng.uniform(-0.1, 0.3) / 252
+            data[ticker] = 100 * np.exp(np.cumsum(rng.normal(drift, 0.01, days)))
+        return pd.DataFrame(data, index=index)
+
+    def info(self, ticker):
+        self.info_calls.append(ticker)
+        return {
+            "name": f"{ticker} fund",
+            "category": None,
+            "expense_ratio": 0.001 * (1 + len(ticker) % 4),
+            "total_assets": 5e9,
+            "avg_volume": 1e6,
+        }

@@ -60,6 +60,9 @@ class RebalancingResult:
         idle_cash_weight: Share of the portfolio currently in cash.
         cash_threshold: Cash share at which investing it is triggered.
         rebalance_reasons: What triggered the recommendation to trade.
+        sleeves: Per sleeve: its bounds and its current and target weight.
+            Current weights are shares of the invested holdings (cash left
+            out), like drift; target weights are shares of the portfolio.
     """
 
     current_weights: dict[str, float]
@@ -89,6 +92,12 @@ class RebalancingResult:
     idle_cash_weight: float = 0.0
     cash_threshold: float = 0.0
     rebalance_reasons: list[str] = field(default_factory=list)
+    sleeves: list[dict[str, Any]] = field(default_factory=list)
+
+
+# A sleeve this far outside its bounds is a reason to trade. Smaller misses
+# are price noise and not worth the cost of a session.
+SLEEVE_SLACK = 0.005
 
 
 class RebalancingEngine:
@@ -242,15 +251,18 @@ class RebalancingEngine:
     ) -> list[str]:
         """Order tickers by which to keep when two are near-duplicates.
 
-        Required tickers come first, then current holdings (largest first, to
-        avoid needless trades), then cheaper and more liquid funds.
+        Required tickers come first, then ETFs chosen for a sleeve, then
+        current holdings (largest first, to avoid needless trades), then
+        cheaper and more liquid funds.
         """
         expense_ratios = etf_universe.get_expense_ratios()
         volumes = {e.ticker: e.avg_daily_volume for e in etf_universe.etfs}
+        in_sleeve = {t for sleeve in constraints.sleeves for t in sleeve.tickers}
 
         def sort_key(ticker: str) -> tuple:
             return (
                 ticker not in constraints.required_tickers,
+                ticker not in in_sleeve,
                 -current_weights.get(ticker, 0.0),
                 expense_ratios.get(ticker, 0.0),
                 -volumes.get(ticker, 0),
@@ -448,6 +460,19 @@ class RebalancingEngine:
             ),
             protected=held | constraints.required_tickers,
         )
+        # A sleeve ETF is dropped only for a duplicate in the same sleeves.
+        # Two sleeves may hold correlated ETFs on purpose (an equal-weight
+        # fund next to a cap-weighted core), and swapping one for a fund
+        # outside its sleeve would empty the sleeve.
+        sleeves_of = {
+            t: {s.name for s in constraints.sleeves if t in s.tickers}
+            for t in optimizable_tickers
+        }
+        redundant = {
+            t: (kept, correlation)
+            for t, (kept, correlation) in redundant.items()
+            if sleeves_of[t] <= sleeves_of.get(kept, set())
+        }
         for ticker, (kept, correlation) in redundant.items():
             excluded_tickers[ticker] = (
                 f"{correlation:.2f} correlated with {kept}, which is kept"
@@ -635,6 +660,20 @@ class RebalancingEngine:
                 f"{idle_cash_weight:.1%} of the portfolio is uninvested cash "
                 f"(threshold {self.cash_threshold:.1%})."
             )
+        sleeves = self._sleeve_report(constraints, invested_allocation, current_weights, target_weights)
+        for sleeve in sleeves:
+            if sleeve["current"] is None:
+                continue
+            if sleeve["current"] < sleeve["min"] - SLEEVE_SLACK:
+                rebalance_reasons.append(
+                    f"Sleeve {sleeve['name']} is at {sleeve['current']:.1%} of the "
+                    f"invested holdings, below its {sleeve['min']:.1%} minimum."
+                )
+            elif sleeve["current"] > sleeve["max"] + SLEEVE_SLACK:
+                rebalance_reasons.append(
+                    f"Sleeve {sleeve['name']} is at {sleeve['current']:.1%} of the "
+                    f"invested holdings, above its {sleeve['max']:.1%} maximum."
+                )
         should_rebalance = (
             bool(rebalance_reasons) and bool(trades) and not optimization_failed
         )
@@ -681,6 +720,41 @@ class RebalancingEngine:
             idle_cash_weight=idle_cash_weight,
             cash_threshold=self.cash_threshold,
             rebalance_reasons=rebalance_reasons,
+            sleeves=sleeves,
         )
+
+    @staticmethod
+    def _sleeve_report(
+        constraints: AllocationConstraints,
+        invested_allocation: dict[str, float],
+        current_weights: dict[str, float],
+        target_weights: dict[str, float],
+    ) -> list[dict[str, Any]]:
+        """Bounds and current and target weight of every sleeve.
+
+        The current weight is measured on the invested holdings, like drift,
+        so cash waiting to be invested does not count as a sleeve below its
+        minimum. It is None when nothing is invested yet.
+        """
+        invested = {t: w for t, w in current_weights.items() if t != "_CASH" and w > 0}
+        total = sum(invested.values())
+        report = []
+        for sleeve in constraints.sleeves:
+            current = (
+                sleeve.weight({t: w / total for t, w in invested.items()})
+                if invested_allocation and total > 0
+                else None
+            )
+            report.append(
+                {
+                    "name": sleeve.name,
+                    "tickers": sorted(sleeve.tickers),
+                    "min": sleeve.min_weight,
+                    "max": sleeve.max_weight,
+                    "current": current,
+                    "target": sleeve.weight(target_weights),
+                }
+            )
+        return report
 
 
