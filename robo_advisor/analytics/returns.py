@@ -19,24 +19,33 @@ class ReturnsCalculator:
         self,
         asset_returns: pd.DataFrame,
         weights: dict[str, float],
+        cash_rate: float = 0.0,
     ) -> pd.Series:
         """Calculate portfolio returns given asset returns and weights.
 
+        Weights are used as given. Whatever they leave short of 100% is cash,
+        which earns ``cash_rate``; a portfolio that is mostly cash is therefore
+        measured as mostly cash rather than as its invested part scaled up.
+
         Args:
             asset_returns: DataFrame with asset returns (dates x tickers).
-            weights: Dictionary mapping ticker to portfolio weight.
+            weights: Dictionary mapping ticker to portfolio weight. A "_CASH"
+                entry is ignored, since cash is implied by the other weights.
+            cash_rate: Annual rate earned on the cash part.
 
         Returns:
             Series of portfolio returns.
         """
-        # Filter to only assets in weights
-        tickers = [t for t in weights.keys() if t in asset_returns.columns]
-        weight_array = np.array([weights[t] for t in tickers])
+        tickers = [
+            t for t in weights if t != "_CASH" and t in asset_returns.columns
+        ]
+        weight_array = np.array([weights[t] for t in tickers], dtype=float)
 
-        # Ensure weights sum to 1
-        weight_array = weight_array / weight_array.sum()
+        cash_weight = max(0.0, 1.0 - float(weight_array.sum()))
+        daily_cash = (1 + cash_rate) ** (1 / self.trading_days_per_year) - 1
 
-        returns = asset_returns[tickers].values @ weight_array
+        returns = asset_returns[tickers].to_numpy() @ weight_array
+        returns = returns + cash_weight * daily_cash
         return pd.Series(returns, index=asset_returns.index, name="portfolio")
 
     def annualize_return(self, daily_returns: pd.Series) -> float:

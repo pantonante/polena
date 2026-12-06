@@ -16,7 +16,7 @@ from robo_advisor.costs.transaction import (
 from robo_advisor.data.fetcher import DataFetcher
 from robo_advisor.data.history import select_estimation_window
 from robo_advisor.models.constraints import AllocationConstraints
-from robo_advisor.models.etf_universe import ETFUniverse
+from robo_advisor.models.etf_universe import ETF, ETFUniverse
 from robo_advisor.models.portfolio import Portfolio
 from robo_advisor.optimization.base import BaseOptimizer, OptimizationResult
 from robo_advisor.optimization.mean_variance import MeanVarianceOptimizer
@@ -264,9 +264,17 @@ class RebalancingEngine:
         universe_tickers = etf_universe.get_tickers()
         all_tickers = list(set(portfolio_tickers + universe_tickers))
 
+        # Holdings outside the universe still need an asset class, an expense
+        # ratio and a return history, or the current portfolio cannot be
+        # measured and compared with the proposed one.
+        outside_universe = [t for t in portfolio_tickers if t not in universe_tickers]
+        known_etfs = ETFUniverse(
+            etfs=etf_universe.etfs + [ETF(ticker=t) for t in outside_universe]
+        )
+
         # Fetch ETF info (needed for asset class inference from yfinance categories)
         print("Fetching ETF metadata...")
-        etf_universe.fetch_all_info()
+        known_etfs.fetch_all_info()
 
         # Fetch current prices
         print("Fetching current prices...")
@@ -279,7 +287,7 @@ class RebalancingEngine:
         current_weights = portfolio.get_weights(current_prices)
 
         # Get ticker to asset class mapping (must be after fetch_all_info for correct categories)
-        ticker_to_ac = etf_universe.get_ticker_to_asset_class()
+        ticker_to_ac = known_etfs.get_ticker_to_asset_class()
 
         # Current allocation by asset class
         current_allocation = portfolio.get_allocation_by_asset_class(
@@ -287,20 +295,20 @@ class RebalancingEngine:
         )
 
         # Set up volume data for cost model
-        volumes = {e.ticker: e.avg_daily_volume for e in etf_universe.etfs}
+        volumes = {e.ticker: e.avg_daily_volume for e in known_etfs.etfs}
         self.cost_model.set_volumes(volumes)
 
         # Fetch historical returns
         print("Fetching historical data...")
         raw_returns = self.data_fetcher.get_returns(
-            universe_tickers, include_benchmark=True
+            universe_tickers + outside_universe, include_benchmark=True
         )
 
         # Drop tickers with too little history rather than letting the
         # youngest one shorten the window for all the others.
         benchmark_ticker = self.data_fetcher.benchmark_ticker
         window = select_estimation_window(
-            raw_returns,
+            raw_returns.drop(columns=outside_universe, errors="ignore"),
             min_history_days=self.min_history_days,
             always_keep=[benchmark_ticker],
         )
@@ -343,9 +351,25 @@ class RebalancingEngine:
             returns[benchmark_ticker] if benchmark_ticker in returns.columns else None
         )
 
-        # Calculate current portfolio returns
+        # Returns for measuring portfolios: the estimation window plus the
+        # holdings that are not candidates for the optimization.
+        metric_returns = returns.copy()
+        for ticker in outside_universe:
+            if ticker in raw_returns.columns:
+                history = raw_returns[ticker].reindex(returns.index)
+            else:
+                history = pd.Series(float("nan"), index=returns.index)
+            missing = int(history.isna().sum())
+            if missing:
+                print(
+                    f"Warning: {ticker} has no returns on {missing} of "
+                    f"{len(history)} days; treated as flat on those days"
+                )
+            metric_returns[ticker] = history.fillna(0.0)
+
+        # Calculate current portfolio returns (cash earns the risk-free rate)
         current_portfolio_returns = self.returns_calc.calculate_portfolio_returns(
-            returns, current_weights
+            metric_returns, current_weights, cash_rate=self.risk_free_rate
         )
 
         # Calculate current risk metrics
@@ -394,7 +418,9 @@ class RebalancingEngine:
         else:
             # Calculate projected portfolio returns
             projected_portfolio_returns = (
-                self.returns_calc.calculate_portfolio_returns(returns, target_weights)
+                self.returns_calc.calculate_portfolio_returns(
+                    metric_returns, target_weights, cash_rate=self.risk_free_rate
+                )
             )
 
             # Calculate projected risk metrics
@@ -417,9 +443,8 @@ class RebalancingEngine:
         trade_costs, total_cost = self.cost_model.calculate_total_costs(trades)
 
         # Calculate expense ratios
-        expense_ratios = etf_universe.get_expense_ratios()
-        current_expense_ratio = etf_universe.weighted_expense_ratio(current_weights)
-        projected_expense_ratio = etf_universe.weighted_expense_ratio(target_weights)
+        current_expense_ratio = known_etfs.weighted_expense_ratio(current_weights)
+        projected_expense_ratio = known_etfs.weighted_expense_ratio(target_weights)
 
         return RebalancingResult(
             current_weights=current_weights,
