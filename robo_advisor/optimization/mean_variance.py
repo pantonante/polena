@@ -1,7 +1,7 @@
 """Mean-Variance (Markowitz) portfolio optimization."""
 
+import cvxpy as cp
 import numpy as np
-from scipy.optimize import minimize
 
 from robo_advisor.optimization.base import BaseOptimizer, OptimizationProblem
 
@@ -53,7 +53,7 @@ class MeanVarianceOptimizer(BaseOptimizer):
         self.mode = mode
 
     def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
-        """Solve the Mean-Variance problem.
+        """Solve the Mean-Variance problem as a convex program.
 
         Args:
             problem: Estimates, bounds and asset class limits.
@@ -61,64 +61,95 @@ class MeanVarianceOptimizer(BaseOptimizer):
         Returns:
             Tuple of (weights or None, message).
         """
-        exp_returns = problem.expected_returns
-        cov_matrix = problem.covariance
-        n_assets = problem.n_assets
-
-        # Initial weights (equal weight)
-        x0 = np.ones(n_assets) / n_assets
-
-        # Weights sum to 1
-        scipy_constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
-
-        # Asset class constraints
-        for i in range(len(problem.asset_classes)):
-            row = problem.class_matrix[i]
-            scipy_constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, row=row, lb=problem.class_lower[i]: row @ w - lb,
-                }
-            )
-            scipy_constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, row=row, ub=problem.class_upper[i]: ub - row @ w,
-                }
-            )
-
-        bounds = list(zip(problem.lower, problem.upper))
-
-        # Objective function
         if self.mode == "max_sharpe":
+            weights = self._solve_max_sharpe(problem)
+            if weights is not None:
+                return weights, "Mean-Variance optimization (max_sharpe) converged"
 
-            def objective(w: np.ndarray) -> float:
-                port_return = w @ exp_returns
-                port_vol = np.sqrt(w @ cov_matrix @ w)
-                if port_vol < 1e-10:
-                    return 0.0
-                # Negative because we minimize
-                return -(port_return - self.risk_free_rate) / port_vol
+            # The Sharpe problem has no solution when no allowed portfolio is
+            # expected to beat the risk-free rate. The lowest-risk portfolio
+            # is the sensible answer then.
+            weights = self._solve_utility(problem, return_weight=0.0)
+            if weights is None:
+                return None, "Mean-Variance optimization failed: no feasible portfolio"
+            return weights, (
+                "No allowed portfolio has an expected return above the "
+                f"risk-free rate ({self.risk_free_rate:.1%}); returning the "
+                "minimum-variance portfolio instead of the maximum Sharpe one"
+            )
 
-        else:  # risk_aversion mode
+        weights = self._solve_utility(problem, return_weight=1.0)
+        if weights is None:
+            return None, "Mean-Variance optimization failed: no feasible portfolio"
+        return weights, "Mean-Variance optimization (risk_aversion) converged"
 
-            def objective(w: np.ndarray) -> float:
-                port_return = w @ exp_returns
-                port_var = w @ cov_matrix @ w
-                # Maximize utility, so negate for minimization
-                utility = port_return - 0.5 * self.risk_aversion * port_var
-                return -utility
+    def _solve_max_sharpe(self, problem: OptimizationProblem) -> np.ndarray | None:
+        """Maximize the Sharpe ratio.
 
-        result = minimize(
-            objective,
-            x0,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=scipy_constraints,
-            options={"maxiter": 1000, "ftol": 1e-9},
+        The ratio itself is not convex, but it does not change when the
+        weights are scaled. Writing y = kappa * w and fixing the excess return
+        of y at 1 turns the problem into minimizing the variance of y, a
+        convex quadratic program with a single global optimum. Every weight
+        constraint is multiplied by kappa, which keeps it linear.
+
+        Returns:
+            Optimal weights, or None if no allowed portfolio has a positive
+            expected excess return.
+        """
+        excess_returns = problem.expected_returns - self.risk_free_rate
+
+        y = cp.Variable(problem.n_assets, nonneg=True)
+        kappa = cp.Variable(nonneg=True)
+
+        constraints = [
+            excess_returns @ y == 1,
+            cp.sum(y) == kappa,
+            y >= problem.lower * kappa,
+            y <= problem.upper * kappa,
+        ]
+        if problem.asset_classes:
+            class_totals = problem.class_matrix @ y
+            constraints.append(class_totals >= problem.class_lower * kappa)
+            constraints.append(class_totals <= problem.class_upper * kappa)
+
+        variance = cp.quad_form(y, cp.psd_wrap(problem.covariance))
+        if not self._run(cp.Problem(cp.Minimize(variance), constraints)):
+            return None
+        if kappa.value is None or kappa.value <= 1e-10:
+            return None
+        return np.array(y.value).flatten() / float(kappa.value)
+
+    def _solve_utility(
+        self, problem: OptimizationProblem, return_weight: float
+    ) -> np.ndarray | None:
+        """Maximize return_weight * E[R] - 0.5 * risk_aversion * variance.
+
+        With return_weight 0 this is the minimum-variance portfolio, whatever
+        the risk aversion.
+        """
+        risk_aversion = self.risk_aversion if return_weight > 0 else 1.0
+        w = cp.Variable(problem.n_assets)
+
+        constraints = [cp.sum(w) == 1, w >= problem.lower, w <= problem.upper]
+        if problem.asset_classes:
+            class_totals = problem.class_matrix @ w
+            constraints.append(class_totals >= problem.class_lower)
+            constraints.append(class_totals <= problem.class_upper)
+
+        variance = cp.quad_form(w, cp.psd_wrap(problem.covariance))
+        utility = (
+            return_weight * (problem.expected_returns @ w)
+            - 0.5 * risk_aversion * variance
         )
+        if not self._run(cp.Problem(cp.Maximize(utility), constraints)):
+            return None
+        return np.array(w.value).flatten()
 
-        if not result.success:
-            return None, f"Optimization failed: {result.message}"
-
-        return result.x, f"Mean-Variance optimization ({self.mode}) converged"
+    @staticmethod
+    def _run(cvxpy_problem: cp.Problem) -> bool:
+        """Solve a problem and report whether an optimum was found."""
+        try:
+            cvxpy_problem.solve(solver=cp.CLARABEL)
+        except cp.error.SolverError:
+            return False
+        return cvxpy_problem.status in ("optimal", "optimal_inaccurate")
