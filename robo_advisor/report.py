@@ -274,7 +274,14 @@ class ReportGenerator:
                 diff_str = f"{diff:+.2%}"
             lines.append(f"| {label} | {current_str} | {projected_str} | {diff_str} |")
         lines.extend(["", "## Recommendation", ""])
-        if result.should_rebalance:
+        if not result.optimization_result.success:
+            lines.extend([
+                "**NO RECOMMENDATION**",
+                "",
+                "The optimization did not produce a portfolio, so no trades are proposed.",
+                f"Reason: {result.optimization_result.message}",
+            ])
+        elif result.should_rebalance:
             improvement = (
                 result.projected_metrics.get("sharpe_ratio", 0)
                 - result.current_metrics.get("sharpe_ratio", 0)
@@ -633,7 +640,18 @@ class ReportGenerator:
 
     def _print_recommendation(self, result: RebalancingResult) -> None:
         """Print final recommendation."""
-        if result.should_rebalance:
+        if not result.optimization_result.success:
+            message = Text()
+            message.append("Recommendation: ", style="bold")
+            message.append("NO RECOMMENDATION\n\n", style="bold red")
+            message.append(
+                "The optimization did not produce a portfolio, "
+                "so no trades are proposed.\n"
+            )
+            message.append(f"Reason: {result.optimization_result.message}")
+
+            self.console.print(Panel(message, border_style="red"))
+        elif result.should_rebalance:
             improvement = (
                 result.projected_metrics.get("sharpe_ratio", 0)
                 - result.current_metrics.get("sharpe_ratio", 0)

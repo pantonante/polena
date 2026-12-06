@@ -14,7 +14,8 @@ class OptimizationResult:
     """Result of portfolio optimization.
 
     Attributes:
-        weights: Dictionary mapping ticker to optimal weight.
+        weights: Dictionary mapping ticker to optimal weight. Empty when the
+            optimization failed: a failed run has no portfolio to recommend.
         expected_return: Expected annual return of optimal portfolio.
         expected_volatility: Expected annual volatility of optimal portfolio.
         sharpe_ratio: Sharpe ratio of optimal portfolio.

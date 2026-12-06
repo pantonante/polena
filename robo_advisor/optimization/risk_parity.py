@@ -179,7 +179,7 @@ class RiskParityOptimizer(BaseOptimizer):
 
         if not result.success:
             return OptimizationResult(
-                weights={t: 1.0 / n_assets for t in tickers},
+                weights={},
                 expected_return=0.0,
                 expected_volatility=0.0,
                 sharpe_ratio=0.0,

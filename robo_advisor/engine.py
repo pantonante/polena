@@ -299,10 +299,17 @@ class RebalancingEngine:
             ticker_to_ac,
         )
 
-        if not optimization_result.success:
+        optimization_failed = not optimization_result.success
+        if optimization_failed:
+            # Without a solution there is nothing to trade towards. Keep the
+            # current holdings as the target so no orders are generated.
             print(f"Warning: {optimization_result.message}")
-
-        target_weights = optimization_result.weights
+            print("No trades will be recommended.")
+            target_weights = {
+                t: w for t, w in current_weights.items() if t != "_CASH" and w > 0
+            }
+        else:
+            target_weights = optimization_result.weights
 
         # Calculate target allocation by asset class
         target_allocation: dict[str, float] = {}
@@ -315,28 +322,33 @@ class RebalancingEngine:
         drift = self.calculate_drift(current_allocation, constraints.asset_class_targets)
 
         # Should we rebalance?
-        should_rebalance = drift >= self.rebalance_threshold
+        should_rebalance = drift >= self.rebalance_threshold and not optimization_failed
 
-        # Calculate projected portfolio returns
-        projected_portfolio_returns = self.returns_calc.calculate_portfolio_returns(
-            returns, target_weights
-        )
+        if optimization_failed:
+            projected_metrics = dict(current_metrics)
+            trades: list[TradeOrder] = []
+            residual_cash = 0.0
+        else:
+            # Calculate projected portfolio returns
+            projected_portfolio_returns = (
+                self.returns_calc.calculate_portfolio_returns(returns, target_weights)
+            )
 
-        # Calculate projected risk metrics
-        projected_metrics = self.risk_metrics.calculate_all(
-            projected_portfolio_returns, benchmark_returns
-        )
+            # Calculate projected risk metrics
+            projected_metrics = self.risk_metrics.calculate_all(
+                projected_portfolio_returns, benchmark_returns
+            )
 
-        # Calculate trades (shares rounded to integers)
-        trades, residual_cash = self.cost_model.calculate_rebalancing_trades(
-            current_weights,
-            target_weights,
-            portfolio_value,
-            current_prices,
-        )
+            # Calculate trades (shares rounded to integers)
+            trades, residual_cash = self.cost_model.calculate_rebalancing_trades(
+                current_weights,
+                target_weights,
+                portfolio_value,
+                current_prices,
+            )
 
-        # Filter small trades
-        trades = self.cost_model.filter_small_trades(trades)
+            # Filter small trades
+            trades = self.cost_model.filter_small_trades(trades)
 
         # Calculate costs
         trade_costs, total_cost = self.cost_model.calculate_total_costs(trades)
