@@ -19,6 +19,7 @@ A sophisticated robo-advisor CLI tool for rebalancing ETF and stock portfolios u
   - Bid-ask spread estimation
   - Market impact modeling for large orders
   - Minimum trade size filtering
+  - Whole-share orders sized to the cash available, so the trade list never overspends
 
 - **Best Practices**
   - ETF expense ratio consideration

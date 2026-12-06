@@ -85,7 +85,7 @@ class ReportGenerator:
             "trades": [
                 {
                     "ticker": t.ticker,
-                    "shares": int(t.shares),
+                    "shares": int(t.shares) if t.shares == int(t.shares) else t.shares,
                     "price": t.price,
                     "value": t.value,
                     "action": "BUY" if t.is_buy else "SELL",
@@ -145,7 +145,7 @@ class ReportGenerator:
                 else "N/A"
             )
             + " |",
-            f"| Residual Cash | ${result.residual_cash:,.2f} |",
+            f"| Cash After Trades | ${result.residual_cash:,.2f} |",
             f"| Realized Gains from Sales | ${result.realized_gains:,.2f} |",
             f"| Estimated Tax | ${result.estimated_tax:,.2f} |",
             f"| History Used | {self._history_text(result)} |",
@@ -221,7 +221,7 @@ class ReportGenerator:
             for trade in sorted(result.trades, key=lambda t: (t.is_buy, t.ticker)):
                 action = "BUY" if trade.is_buy else "SELL"
                 lines.append(
-                    f"| {action} | {trade.ticker} | {abs(int(trade.shares)):,} | "
+                    f"| {action} | {trade.ticker} | {self._shares_text(trade.shares)} | "
                     f"${trade.price:,.2f} | ${trade.value:,.2f} |"
                 )
             lines.append("")
@@ -443,6 +443,14 @@ class ReportGenerator:
         self.console.print()
 
     @staticmethod
+    def _shares_text(shares: float) -> str:
+        """Format a share count, keeping the fraction when there is one."""
+        shares = abs(shares)
+        if shares == int(shares):
+            return f"{int(shares):,}"
+        return f"{shares:,.4f}"
+
+    @staticmethod
     def _target_cash_weight(result: RebalancingResult) -> float:
         """Share of the target portfolio that is not invested."""
         invested = sum(w for t, w in result.target_weights.items() if t != "_CASH")
@@ -523,9 +531,7 @@ class ReportGenerator:
             if result.portfolio_value > 0
             else "N/A",
         )
-        table.add_row(
-            "Residual Cash (from rounding)", f"${result.residual_cash:,.2f}"
-        )
+        table.add_row("Cash After Trades", f"${result.residual_cash:,.2f}")
         table.add_row(
             "Realized Gains from Sales", f"${result.realized_gains:,.2f}"
         )
@@ -653,7 +659,7 @@ class ReportGenerator:
 
         for trade in sorted_trades:
             action = "[green]BUY[/green]" if trade.is_buy else "[red]SELL[/red]"
-            shares_text = f"{abs(int(trade.shares)):,}"
+            shares_text = self._shares_text(trade.shares)
 
             table.add_row(
                 action,

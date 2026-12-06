@@ -47,7 +47,7 @@ class RebalancingResult:
         drift: Maximum allocation drift from target.
         should_rebalance: Whether rebalancing is recommended.
         portfolio_value: Total portfolio value.
-        residual_cash: Cash left unallocated due to rounding shares to integers.
+        residual_cash: Cash left after the proposed trades and their costs.
         estimation_start: First date of the return history used.
         estimation_end: Last date of the return history used.
         estimation_days: Number of daily observations used.
@@ -541,7 +541,7 @@ class RebalancingEngine:
         if optimization_failed:
             projected_metrics = dict(current_metrics)
             trades: list[TradeOrder] = []
-            residual_cash = 0.0
+            residual_cash = portfolio.cash
         else:
             # Calculate projected portfolio returns
             projected_portfolio_returns = (
@@ -555,16 +555,15 @@ class RebalancingEngine:
                 projected_portfolio_returns, benchmark_returns
             )
 
-            # Calculate trades (shares rounded to integers)
+            # Whole-share trades, sized to the cash actually available and
+            # with trades below the minimum size already left out.
             trades, residual_cash = self.cost_model.calculate_rebalancing_trades(
-                current_weights,
+                {h.ticker: h.shares for h in portfolio.holdings},
                 target_weights,
                 portfolio_value,
                 current_prices,
+                portfolio.cash,
             )
-
-            # Filter small trades
-            trades = self.cost_model.filter_small_trades(trades)
 
         # Calculate costs
         trade_costs, total_cost = self.cost_model.calculate_total_costs(trades)
