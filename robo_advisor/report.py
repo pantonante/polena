@@ -106,6 +106,7 @@ class ReportGenerator:
                 "current": result.current_metrics,
                 "projected": result.projected_metrics,
             },
+            "backtest": self._backtest_dict(result),
             "data": {
                 "estimation_start": result.estimation_start,
                 "estimation_end": result.estimation_end,
@@ -254,7 +255,15 @@ class ReportGenerator:
             if current_annual - projected_annual > 0:
                 lines.append(f"| *Annual Savings* | | ${current_annual - projected_annual:,.2f} |")
             lines.append("")
-        lines.extend(["## Risk Metrics Comparison", ""])
+        lines.extend(self._backtest_markdown(result))
+        lines.extend([
+            "## Risk Metrics Comparison (in-sample)",
+            "",
+            "*Measured on the same history the optimizer was fitted on, so the "
+            "projected column is optimistic. See the backtest for the "
+            "out-of-sample record.*",
+            "",
+        ])
         metrics_display = [
             ("annualized_return", "Annual Return"),
             ("annualized_volatility", "Volatility"),
@@ -300,7 +309,8 @@ class ReportGenerator:
                 f"Portfolio has drifted {result.drift:.1%} from target.",
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio).",
-                f"Expected Sharpe improvement: {improvement:+.3f}",
+                f"In-sample Sharpe change: {improvement:+.3f}",
+                *self._backtest_summary(result),
             ])
         else:
             lines.extend([
@@ -310,6 +320,127 @@ class ReportGenerator:
             ])
         lines.append("")
         return "\n".join(lines)
+
+    BACKTEST_METRICS = [
+        ("annualized_return", "Annual Return", "{:.2%}"),
+        ("annualized_volatility", "Volatility", "{:.2%}"),
+        ("sharpe_ratio", "Sharpe Ratio", "{:.3f}"),
+        ("max_drawdown", "Max Drawdown", "{:.2%}"),
+        ("cvar_95", "CVaR (95%)", "{:.2%}"),
+    ]
+
+    @staticmethod
+    def _backtest_dict(result: RebalancingResult) -> dict[str, Any] | None:
+        """Backtest as a JSON-serializable dictionary."""
+        backtest = result.backtest
+        if backtest is None:
+            return None
+        return {
+            "ran": backtest.ran,
+            "message": backtest.message,
+            "start": backtest.start,
+            "end": backtest.end,
+            "days": backtest.n_days,
+            "rebalances": backtest.n_rebalances,
+            "failed_rebalances": backtest.failed_rebalances,
+            "train_days": backtest.train_days,
+            "rebalance_days": backtest.rebalance_days,
+            "average_turnover": backtest.average_turnover,
+            "strategy": backtest.strategy_metrics,
+            "naive_mix": backtest.baseline_metrics,
+            "benchmark": backtest.benchmark_metrics,
+        }
+
+    def _backtest_rows(self, result: RebalancingResult) -> list[tuple[str, str, str, str]]:
+        """Rows of (metric, strategy, naive mix, benchmark) for the backtest."""
+        backtest = result.backtest
+        rows = []
+        for key, label, fmt in self.BACKTEST_METRICS:
+            columns = [
+                fmt.format(metrics[key]) if key in metrics else "-"
+                for metrics in (
+                    backtest.strategy_metrics,
+                    backtest.baseline_metrics,
+                    backtest.benchmark_metrics,
+                )
+            ]
+            rows.append((label, *columns))
+        return rows
+
+    @staticmethod
+    def _backtest_period(result: RebalancingResult) -> str:
+        """One-line description of what the backtest covered."""
+        backtest = result.backtest
+        text = (
+            f"{backtest.n_days} out-of-sample trading days "
+            f"({backtest.start} to {backtest.end}), re-optimized every "
+            f"{backtest.rebalance_days} days ({backtest.n_rebalances} times), "
+            f"average turnover {backtest.average_turnover:.1%} per rebalance."
+        )
+        if backtest.failed_rebalances:
+            text += (
+                f" {backtest.failed_rebalances} re-optimizations failed and "
+                "kept the previous weights."
+            )
+        return text
+
+    @staticmethod
+    def _backtest_summary(result: RebalancingResult) -> list[str]:
+        """Out-of-sample comparison for the recommendation, if available."""
+        backtest = result.backtest
+        if backtest is None or not backtest.ran:
+            return []
+        strategy = backtest.strategy_metrics.get("sharpe_ratio", 0.0)
+        naive = backtest.baseline_metrics.get("sharpe_ratio", 0.0)
+        verdict = "ahead of" if strategy > naive else "behind"
+        return [
+            f"Out of sample, this strategy's Sharpe ratio was {strategy:.3f}, "
+            f"{verdict} {naive:.3f} for a naive mix of the same ETFs."
+        ]
+
+    def _backtest_markdown(self, result: RebalancingResult) -> list[str]:
+        """Backtest section of the markdown report."""
+        backtest = result.backtest
+        if backtest is None:
+            return []
+        lines = ["## Out-of-Sample Backtest", ""]
+        if not backtest.ran:
+            return lines + [f"*{backtest.message}*", ""]
+        lines.extend([
+            self._backtest_period(result),
+            "",
+            "| Metric | Strategy | Naive Mix | Benchmark |",
+            "|--------|----------|-----------|-----------|",
+        ])
+        for row in self._backtest_rows(result):
+            lines.append("| " + " | ".join(row) + " |")
+        lines.extend(["", f"*{backtest.message}*", ""])
+        return lines
+
+    def _print_backtest(self, result: RebalancingResult) -> None:
+        """Print the out-of-sample backtest."""
+        backtest = result.backtest
+        if backtest is None:
+            return
+        if not backtest.ran:
+            self.console.print(f"[yellow]Backtest skipped: {backtest.message}[/yellow]")
+            self.console.print()
+            return
+
+        table = Table(
+            title="Out-of-Sample Backtest",
+            caption=f"{self._backtest_period(result)} {backtest.message}",
+            border_style="blue",
+        )
+        table.add_column("Metric", style="dim")
+        table.add_column("Strategy", justify="right", style="bold")
+        table.add_column("Naive Mix", justify="right")
+        table.add_column("Benchmark", justify="right")
+        for row in self._backtest_rows(result):
+            table.add_row(*row)
+
+        self.console.print(table)
+        self.console.print()
 
     @staticmethod
     def _target_cash_weight(result: RebalancingResult) -> float:
@@ -360,6 +491,9 @@ class ReportGenerator:
 
         # Transaction Costs
         self._print_costs(result)
+
+        # Out-of-sample backtest
+        self._print_backtest(result)
 
         # Risk Metrics Comparison
         self._print_metrics(result)
@@ -605,7 +739,11 @@ class ReportGenerator:
 
     def _print_metrics(self, result: RebalancingResult) -> None:
         """Print risk metrics comparison."""
-        table = Table(title="Risk Metrics Comparison", border_style="blue")
+        table = Table(
+            title="Risk Metrics Comparison (in-sample)",
+            caption="Same history the optimizer was fitted on; projected is optimistic",
+            border_style="blue",
+        )
         table.add_column("Metric", style="dim")
         table.add_column("Current", justify="right")
         table.add_column("Projected", justify="right")
@@ -686,7 +824,9 @@ class ReportGenerator:
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio)\n"
             )
-            message.append(f"Expected Sharpe improvement: {improvement:+.3f}")
+            message.append(f"In-sample Sharpe change: {improvement:+.3f}")
+            for line in self._backtest_summary(result):
+                message.append(f"\n{line}")
 
             self.console.print(Panel(message, border_style="green"))
         else:

@@ -239,6 +239,25 @@ Examples:
         ),
     )
 
+    # Backtest parameters
+    parser.add_argument(
+        "--no-backtest",
+        action="store_true",
+        help="Skip the walk-forward out-of-sample backtest",
+    )
+    parser.add_argument(
+        "--backtest-train-days",
+        type=int,
+        default=252,
+        help="History required before the first backtest optimization (default: 252)",
+    )
+    parser.add_argument(
+        "--backtest-rebalance-days",
+        type=int,
+        default=63,
+        help="Trading days between backtest rebalances (default: 63)",
+    )
+
     # Rebalancing threshold
     parser.add_argument(
         "--rebalance-threshold",
@@ -358,6 +377,9 @@ def main() -> int:
             tax_rate=args.tax_rate,
             cost_horizon_years=args.cost_horizon_years,
             sell_outside_universe=args.sell_outside_universe,
+            run_backtest=not args.no_backtest,
+            backtest_train_days=args.backtest_train_days,
+            backtest_rebalance_days=args.backtest_rebalance_days,
         )
 
         # Build optimizer parameters

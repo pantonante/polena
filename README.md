@@ -117,6 +117,16 @@ python main.py \
 
 Mean-Variance and Minimum CVaR start from the current portfolio: the spread on every trade and the tax on selling a holding at a gain are subtracted from the objective, so a trade happens only when its benefit exceeds its cost. Risk Parity has no return objective to weigh costs against and ignores them. A holding with too little history to optimize is left untouched.
 
+#### Backtest Parameters
+
+Every run includes a walk-forward backtest. The strategy is re-optimized at each rebalance date using only the data available up to that date, then held until the next one. The resulting out-of-sample returns are compared with a naive mix (each asset class at its target, split equally among its ETFs) rebalanced on the same dates at the same cost, and with the benchmark. The risk metrics elsewhere in the report are in-sample: they describe the same days the optimizer was fitted on.
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--no-backtest` | off | Skip the backtest |
+| `--backtest-train-days` | 252 | History required before the first backtest optimization. The backtest needs more history than this to have anything to test, so use `--lookback-years` of 3 or more |
+| `--backtest-rebalance-days` | 63 | Trading days between backtest rebalances |
+
 #### Constraint Parameters
 
 | Argument | Default | Description |

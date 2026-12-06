@@ -71,6 +71,13 @@ class MinCVaROptimizer(BaseOptimizer):
                 "Install it with: pip install cvxpy"
             )
 
+    @property
+    def min_training_days(self) -> int:
+        """Days of history needed to populate the CVaR tail."""
+        return int(
+            np.ceil(self.min_tail_observations / (1.0 - self.confidence_level) - 1e-9)
+        )
+
     def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
         """Solve the minimum CVaR problem.
 
@@ -93,9 +100,7 @@ class MinCVaROptimizer(BaseOptimizer):
             np.floor((1.0 - self.confidence_level) * n_scenarios + 1e-9)
         )
         if tail_observations < self.min_tail_observations:
-            needed_days = int(
-                np.ceil(self.min_tail_observations / (1.0 - self.confidence_level))
-            )
+            needed_days = self.min_training_days
             return None, (
                 f"Too little data for CVaR at {self.confidence_level:.0%}: "
                 f"{n_scenarios} days leave {tail_observations} tail "

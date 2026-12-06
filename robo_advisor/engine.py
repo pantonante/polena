@@ -8,6 +8,7 @@ import pandas as pd
 from robo_advisor.analytics.overlap import find_redundant_tickers
 from robo_advisor.analytics.returns import ReturnsCalculator
 from robo_advisor.analytics.risk_metrics import RiskMetrics
+from robo_advisor.backtest import BacktestResult, WalkForwardBacktest
 from robo_advisor.costs.transaction import (
     TradeCost,
     TradeOrder,
@@ -53,6 +54,7 @@ class RebalancingResult:
         excluded_tickers: Tickers left out of the optimization, with the reason.
         realized_gains: Net capital gains realized by the proposed sales.
         estimated_tax: Tax on those gains at the configured rate.
+        backtest: Out-of-sample walk-forward backtest, if it was run.
     """
 
     current_weights: dict[str, float]
@@ -77,6 +79,7 @@ class RebalancingResult:
     excluded_tickers: dict[str, str] = field(default_factory=dict)
     realized_gains: float = 0.0
     estimated_tax: float = 0.0
+    backtest: BacktestResult | None = None
 
 
 class RebalancingEngine:
@@ -109,6 +112,9 @@ class RebalancingEngine:
         tax_rate: float = 0.0,
         cost_horizon_years: float = 1.0,
         sell_outside_universe: bool = False,
+        run_backtest: bool = True,
+        backtest_train_days: int = 252,
+        backtest_rebalance_days: int = 63,
     ) -> None:
         """Initialize RebalancingEngine.
 
@@ -134,6 +140,10 @@ class RebalancingEngine:
                 spread when weighed against annual expected return.
             sell_outside_universe: Sell holdings that are not in the ETF
                 universe instead of keeping them as candidates.
+            run_backtest: Whether to run the walk-forward backtest.
+            backtest_train_days: History required before the first backtest
+                optimization.
+            backtest_rebalance_days: Trading days between backtest rebalances.
         """
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
@@ -144,6 +154,9 @@ class RebalancingEngine:
         self.tax_rate = tax_rate
         self.cost_horizon_years = cost_horizon_years
         self.sell_outside_universe = sell_outside_universe
+        self.run_backtest = run_backtest
+        self.backtest_train_days = backtest_train_days
+        self.backtest_rebalance_days = backtest_rebalance_days
         self.estimator_params = {
             "return_estimator": return_estimator,
             "shrink_covariance": shrink_covariance,
@@ -475,6 +488,24 @@ class RebalancingEngine:
             ),
         )
 
+        # The metrics above and below describe the same days the optimizer
+        # was fitted on. The backtest is the out-of-sample check.
+        backtest = None
+        if self.run_backtest:
+            print("Running walk-forward backtest...")
+            backtest = WalkForwardBacktest(
+                optimizer=self.create_optimizer(optimizer_method, **optimizer_params),
+                risk_metrics=self.risk_metrics,
+                train_days=self.backtest_train_days,
+                rebalance_days=self.backtest_rebalance_days,
+                cost_rate=self.cost_model.spread_bps / 10000,
+            ).run(
+                returns[optimizable_tickers],
+                constraints,
+                ticker_to_ac,
+                benchmark_returns,
+            )
+
         optimization_failed = not optimization_result.success
         if optimization_failed:
             # Without a solution there is nothing to trade towards. Keep the
@@ -575,6 +606,7 @@ class RebalancingEngine:
             excluded_tickers=excluded_tickers,
             realized_gains=realized_gains,
             estimated_tax=estimated_tax,
+            backtest=backtest,
         )
 
 

@@ -227,6 +227,11 @@ class BaseOptimizer(ABC):
             message=message,
         )
 
+    @property
+    def min_training_days(self) -> int:
+        """Fewest days of history this strategy can be optimized on."""
+        return 0
+
     @abstractmethod
     def _solve(self, problem: OptimizationProblem) -> tuple[np.ndarray | None, str]:
         """Solve one optimization problem.
