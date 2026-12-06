@@ -5,6 +5,7 @@ from typing import Any
 
 import pandas as pd
 
+from robo_advisor.analytics.overlap import find_redundant_tickers
 from robo_advisor.analytics.returns import ReturnsCalculator
 from robo_advisor.analytics.risk_metrics import RiskMetrics
 from robo_advisor.costs.transaction import (
@@ -96,6 +97,7 @@ class RebalancingEngine:
         shrink_covariance: bool = True,
         prior_sharpe: float = 0.3,
         prior_years: float = 10.0,
+        max_correlation: float = 0.95,
     ) -> None:
         """Initialize RebalancingEngine.
 
@@ -113,12 +115,15 @@ class RebalancingEngine:
             shrink_covariance: Whether to shrink the covariance estimate.
             prior_sharpe: Annual Sharpe ratio assumed by the return prior.
             prior_years: Years of data the return prior is worth.
+            max_correlation: ETFs correlated above this with a preferred ETF
+                are treated as duplicates and left out (1.0 disables this).
         """
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
         self.rebalance_threshold = rebalance_threshold
         self.cvar_confidence = cvar_confidence
         self.min_history_days = min_history_days
+        self.max_correlation = max_correlation
         self.estimator_params = {
             "return_estimator": return_estimator,
             "shrink_covariance": shrink_covariance,
@@ -181,6 +186,31 @@ class RebalancingEngine:
             )
         else:
             raise ValueError(f"Unknown optimization method: {method}")
+
+    @staticmethod
+    def _ticker_preference(
+        tickers: list[str],
+        constraints: AllocationConstraints,
+        current_weights: dict[str, float],
+        etf_universe: ETFUniverse,
+    ) -> list[str]:
+        """Order tickers by which to keep when two are near-duplicates.
+
+        Required tickers come first, then current holdings (largest first, to
+        avoid needless trades), then cheaper and more liquid funds.
+        """
+        expense_ratios = etf_universe.get_expense_ratios()
+        volumes = {e.ticker: e.avg_daily_volume for e in etf_universe.etfs}
+
+        def sort_key(ticker: str) -> tuple:
+            return (
+                ticker not in constraints.required_tickers,
+                -current_weights.get(ticker, 0.0),
+                expense_ratios.get(ticker, 0.0),
+                -volumes.get(ticker, 0),
+            )
+
+        return sorted(tickers, key=sort_key)
 
     def calculate_drift(
         self,
@@ -287,6 +317,21 @@ class RebalancingEngine:
                 "No ETF in the universe has enough price history to optimize. "
                 "Lower --min-history-days or check the tickers."
             )
+
+        # Keep one ETF from each group of near-duplicates.
+        redundant = find_redundant_tickers(
+            returns[optimizable_tickers],
+            max_correlation=self.max_correlation,
+            priority=self._ticker_preference(
+                optimizable_tickers, constraints, current_weights, etf_universe
+            ),
+        )
+        for ticker, (kept, correlation) in redundant.items():
+            excluded_tickers[ticker] = (
+                f"{correlation:.2f} correlated with {kept}, which is kept"
+            )
+            print(f"Warning: excluding {ticker} ({excluded_tickers[ticker]})")
+        optimizable_tickers = [t for t in optimizable_tickers if t not in redundant]
         print(
             f"Using {window.n_days} trading days "
             f"({window.start:%Y-%m-%d} to {window.end:%Y-%m-%d}) "

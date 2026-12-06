@@ -73,6 +73,8 @@ python main.py \
 | `--min-history-days` | 252 | Minimum trading days of history an ETF needs to be optimized. Younger ETFs are excluded and listed in the report, so they cannot shorten the history used for the others |
 | `--cvar-confidence` | 0.95 | CVaR confidence level (e.g., 0.95 for 95%) |
 
+| `--max-correlation` | 0.95 | ETFs correlated above this with a preferred ETF are treated as duplicates and excluded (listed in the report). Preference goes to required tickers, then current holdings, then lower expense ratio and higher volume. `1.0` disables |
+
 #### Estimation Parameters
 
 | Argument | Default | Description |

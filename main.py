@@ -104,6 +104,16 @@ Examples:
         ),
     )
 
+    parser.add_argument(
+        "--max-correlation",
+        type=float,
+        default=0.95,
+        help=(
+            "ETFs correlated above this with a preferred ETF are treated as "
+            "duplicates and excluded; 1.0 disables (default: 0.95)"
+        ),
+    )
+
     # Estimation parameters
     parser.add_argument(
         "--return-estimator",
@@ -317,6 +327,7 @@ def main() -> int:
             shrink_covariance=not args.no_covariance_shrinkage,
             prior_sharpe=args.prior_sharpe,
             prior_years=args.prior_years,
+            max_correlation=args.max_correlation,
         )
 
         # Build optimizer parameters
