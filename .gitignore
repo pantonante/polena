@@ -16,3 +16,6 @@ install.log
 # Data
 data/
 output/
+# Research reports written by Claude in the repo root; they belong in data/research/
+reports/
+research_notes/

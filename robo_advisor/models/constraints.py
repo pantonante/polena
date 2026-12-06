@@ -3,6 +3,58 @@
 from dataclasses import dataclass, field
 
 
+# No single ETF takes more than a quarter of the portfolio unless asked.
+DEFAULT_MAX_POSITION_WEIGHT = 0.25
+
+
+@dataclass
+class Sleeve:
+    """A named group of ETFs whose combined weight is kept within bounds.
+
+    Sleeves sit across asset classes: "Japan", "short rates" or "core" are
+    ideas, not asset classes, and one sleeve may hold ETFs of several classes.
+    A ticker may belong to more than one sleeve.
+
+    Attributes:
+        name: Name shown to the owner.
+        tickers: ETFs in the sleeve.
+        min_weight: Smallest combined weight of the sleeve's ETFs.
+        max_weight: Largest combined weight of the sleeve's ETFs.
+    """
+
+    name: str
+    tickers: set[str]
+    min_weight: float = 0.0
+    max_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Validate the sleeve."""
+        self.tickers = set(self.tickers)
+        if not self.name.strip():
+            raise ValueError("Every sleeve needs a name")
+        if not self.tickers:
+            raise ValueError(f"Sleeve '{self.name}' has no ETFs")
+        if not 0.0 <= self.min_weight <= self.max_weight <= 1.0:
+            raise ValueError(
+                f"Sleeve '{self.name}' needs 0 <= minimum <= maximum <= 100%, "
+                f"got {self.min_weight:.1%} to {self.max_weight:.1%}"
+            )
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Sleeve":
+        """Build a sleeve from ``{"name", "tickers", "min", "max"}``."""
+        return cls(
+            name=str(data["name"]),
+            tickers={str(t).strip().upper() for t in data["tickers"] if str(t).strip()},
+            min_weight=float(data.get("min", 0.0) or 0.0),
+            max_weight=float(1.0 if data.get("max") is None else data["max"]),
+        )
+
+    def weight(self, weights: dict[str, float]) -> float:
+        """Combined weight of the sleeve's ETFs in ``weights``."""
+        return sum(w for t, w in weights.items() if t in self.tickers and w > 0)
+
+
 @dataclass
 class AllocationConstraints:
     """Defines constraints for portfolio allocation.
@@ -10,22 +62,25 @@ class AllocationConstraints:
     Attributes:
         asset_class_targets: Target allocation per asset class (e.g., {"equity": 0.8, "bond": 0.2}).
         asset_class_tolerance: Allowed deviation from target (e.g., 0.05 for ±5%).
-        min_position_weight: Minimum weight for any single position (0 to allow excluding).
+        min_position_weight: Minimum weight of any position that is held.
+            Positions that would be smaller are left out of the portfolio.
         max_position_weight: Maximum weight for any single position.
         min_positions: Minimum number of positions in portfolio.
         max_positions: Maximum number of positions in portfolio (None for unlimited).
         excluded_tickers: Tickers to exclude from optimization.
         required_tickers: Tickers that must be included in portfolio.
+        sleeves: Groups of ETFs with bounds on their combined weight.
     """
 
     asset_class_targets: dict[str, float] = field(default_factory=dict)
     asset_class_tolerance: float = 0.05
     min_position_weight: float = 0.0
-    max_position_weight: float = 1.0
+    max_position_weight: float = DEFAULT_MAX_POSITION_WEIGHT
     min_positions: int = 1
     max_positions: int | None = None
     excluded_tickers: set[str] = field(default_factory=set)
     required_tickers: set[str] = field(default_factory=set)
+    sleeves: list[Sleeve] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Validate constraints."""
@@ -47,13 +102,47 @@ class AllocationConstraints:
                 "min_position_weight must be <= max_position_weight"
             )
 
+        # Validate position counts
+        if self.min_positions < 1:
+            raise ValueError("min_positions must be >= 1")
+        if self.max_positions is not None and self.max_positions < self.min_positions:
+            raise ValueError("max_positions must be >= min_positions")
+        if self.min_positions * self.min_position_weight > 1.0 + 1e-9:
+            raise ValueError(
+                "min_positions x min_position_weight cannot exceed 100%"
+            )
+
+        self.excluded_tickers = set(self.excluded_tickers)
+        self.required_tickers = set(self.required_tickers)
+        conflict = self.excluded_tickers & self.required_tickers
+        if conflict:
+            raise ValueError(
+                f"Tickers both required and excluded: {', '.join(sorted(conflict))}"
+            )
+
+        names = [sleeve.name for sleeve in self.sleeves]
+        repeated = sorted({n for n in names if names.count(n) > 1})
+        if repeated:
+            raise ValueError(f"Sleeve names must be unique: {', '.join(repeated)}")
+        if sum(sleeve.min_weight for sleeve in self.sleeves) > 1.0 + 1e-9 and all(
+            a.tickers.isdisjoint(b.tickers)
+            for i, a in enumerate(self.sleeves)
+            for b in self.sleeves[i + 1 :]
+        ):
+            raise ValueError("The sleeve minimums add up to more than 100%")
+
     @classmethod
     def from_allocation_string(
         cls,
         allocation_str: str,
         tolerance: float = 0.05,
         min_weight: float = 0.0,
-        max_weight: float = 1.0,
+        max_weight: float = DEFAULT_MAX_POSITION_WEIGHT,
+        min_positions: int = 1,
+        max_positions: int | None = None,
+        excluded_tickers: set[str] | None = None,
+        required_tickers: set[str] | None = None,
+        sleeves: list[Sleeve] | None = None,
     ) -> "AllocationConstraints":
         """Create constraints from allocation string.
 
@@ -62,6 +151,11 @@ class AllocationConstraints:
             tolerance: Allowed deviation from target.
             min_weight: Minimum position weight.
             max_weight: Maximum position weight.
+            min_positions: Minimum number of positions.
+            max_positions: Maximum number of positions (None for unlimited).
+            excluded_tickers: Tickers that must not be held.
+            required_tickers: Tickers that must be held.
+            sleeves: Groups of ETFs with bounds on their combined weight.
 
         Returns:
             AllocationConstraints instance.
@@ -76,6 +170,11 @@ class AllocationConstraints:
             asset_class_tolerance=tolerance,
             min_position_weight=min_weight,
             max_position_weight=max_weight,
+            min_positions=min_positions,
+            max_positions=max_positions,
+            excluded_tickers=excluded_tickers or set(),
+            required_tickers=required_tickers or set(),
+            sleeves=list(sleeves or []),
         )
 
     def get_asset_class_bounds(
@@ -128,15 +227,16 @@ class AllocationConstraints:
             Tuple of (is_valid, list of violation messages).
         """
         violations = []
+        tol = 1e-6  # optimizers satisfy bounds only to solver precision
 
         # Check individual position bounds
         for ticker, weight in weights.items():
             if weight > 0:  # Only check active positions
-                if weight < self.min_position_weight:
+                if weight < self.min_position_weight - tol:
                     violations.append(
                         f"{ticker} weight {weight:.4f} below minimum {self.min_position_weight}"
                     )
-                if weight > self.max_position_weight:
+                if weight > self.max_position_weight + tol:
                     violations.append(
                         f"{ticker} weight {weight:.4f} above maximum {self.max_position_weight}"
                     )
@@ -161,13 +261,24 @@ class AllocationConstraints:
         for ac, target in self.asset_class_targets.items():
             actual = asset_class_weights.get(ac, 0.0)
             min_bound, max_bound = self.get_asset_class_bounds(ac)
-            if actual < min_bound:
+            if actual < min_bound - tol:
                 violations.append(
                     f"{ac} allocation {actual:.4f} below minimum {min_bound:.4f}"
                 )
-            if actual > max_bound:
+            if actual > max_bound + tol:
                 violations.append(
                     f"{ac} allocation {actual:.4f} above maximum {max_bound:.4f}"
+                )
+
+        for sleeve in self.sleeves:
+            actual = sleeve.weight(weights)
+            if actual < sleeve.min_weight - tol:
+                violations.append(
+                    f"Sleeve {sleeve.name} {actual:.4f} below minimum {sleeve.min_weight:.4f}"
+                )
+            if actual > sleeve.max_weight + tol:
+                violations.append(
+                    f"Sleeve {sleeve.name} {actual:.4f} above maximum {sleeve.max_weight:.4f}"
                 )
 
         # Check position count

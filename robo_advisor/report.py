@@ -59,9 +59,15 @@ class ReportGenerator:
             "summary": {
                 "portfolio_value": result.portfolio_value,
                 "drift": result.drift,
+                "rebalance_threshold": result.rebalance_threshold,
+                "idle_cash_weight": result.idle_cash_weight,
+                "cash_threshold": result.cash_threshold,
                 "should_rebalance": result.should_rebalance,
+                "rebalance_reasons": result.rebalance_reasons,
                 "total_transaction_cost": result.total_transaction_cost,
                 "residual_cash": result.residual_cash,
+                "realized_gains": result.realized_gains,
+                "estimated_tax": result.estimated_tax,
                 "current_expense_ratio": result.current_expense_ratio,
                 "projected_expense_ratio": result.projected_expense_ratio,
             },
@@ -75,6 +81,7 @@ class ReportGenerator:
             "allocation": {
                 "current_by_class": result.current_allocation_by_class,
                 "target_by_class": result.target_allocation_by_class,
+                "sleeves": result.sleeves,
             },
             "weights": {
                 "current": result.current_weights,
@@ -83,7 +90,7 @@ class ReportGenerator:
             "trades": [
                 {
                     "ticker": t.ticker,
-                    "shares": int(t.shares),
+                    "shares": int(t.shares) if t.shares == int(t.shares) else t.shares,
                     "price": t.price,
                     "value": t.value,
                     "action": "BUY" if t.is_buy else "SELL",
@@ -103,6 +110,13 @@ class ReportGenerator:
             "metrics": {
                 "current": result.current_metrics,
                 "projected": result.projected_metrics,
+            },
+            "backtest": self._backtest_dict(result),
+            "data": {
+                "estimation_start": result.estimation_start,
+                "estimation_end": result.estimation_end,
+                "estimation_days": result.estimation_days,
+                "excluded_tickers": result.excluded_tickers,
             },
         }
 
@@ -125,7 +139,10 @@ class ReportGenerator:
             "| Metric | Value |",
             "|--------|-------|",
             f"| Portfolio Value | ${result.portfolio_value:,.2f} |",
-            f"| Current Drift | {result.drift:.2%} |",
+            f"| Drift of Invested Holdings | {result.drift:.2%} "
+            f"(threshold {result.rebalance_threshold:.2%}) |",
+            f"| Uninvested Cash | {result.idle_cash_weight:.2%} "
+            f"(threshold {result.cash_threshold:.2%}) |",
             "| Rebalancing Recommended | "
             + ("Yes" if result.should_rebalance else "No") + " |",
             f"| Total Transaction Cost | ${result.total_transaction_cost:,.2f} |",
@@ -136,11 +153,23 @@ class ReportGenerator:
                 else "N/A"
             )
             + " |",
-            f"| Residual Cash | ${result.residual_cash:,.2f} |",
-            "",
-            "## Optimization Result",
+            f"| Cash After Trades | ${result.residual_cash:,.2f} |",
+            f"| Realized Gains from Sales | ${result.realized_gains:,.2f} |",
+            f"| Estimated Tax | ${result.estimated_tax:,.2f} |",
+            f"| History Used | {self._history_text(result)} |",
             "",
         ]
+        if result.excluded_tickers:
+            lines.extend([
+                "## Excluded Tickers",
+                "",
+                "| Ticker | Reason |",
+                "|--------|--------|",
+            ])
+            for ticker, reason in sorted(result.excluded_tickers.items()):
+                lines.append(f"| {ticker} | {reason} |")
+            lines.append("")
+        lines.extend(["## Optimization Result", ""])
         opt = result.optimization_result
         lines.extend([
             "| Metric | Value |",
@@ -182,8 +211,12 @@ class ReportGenerator:
             diff = target - current
             lines.append(f"| {ticker} | {current:.2%} | {target:.2%} | {diff:+.2%} |")
         cash_current = result.current_weights.get("_CASH", 0.0)
-        if cash_current > 0.001:
-            lines.append(f"| Cash | {cash_current:.2%} | 0.00% | {-cash_current:+.2%} |")
+        cash_target = self._target_cash_weight(result)
+        if cash_current > 0.001 or cash_target > 0.001:
+            lines.append(
+                f"| Cash | {cash_current:.2%} | {cash_target:.2%} | "
+                f"{cash_target - cash_current:+.2%} |"
+            )
         lines.extend(["", "## Recommended Trades", ""])
         if not result.trades:
             lines.append("*No trades recommended.*")
@@ -196,7 +229,7 @@ class ReportGenerator:
             for trade in sorted(result.trades, key=lambda t: (t.is_buy, t.ticker)):
                 action = "BUY" if trade.is_buy else "SELL"
                 lines.append(
-                    f"| {action} | {trade.ticker} | {abs(int(trade.shares)):,} | "
+                    f"| {action} | {trade.ticker} | {self._shares_text(trade.shares)} | "
                     f"${trade.price:,.2f} | ${trade.value:,.2f} |"
                 )
             lines.append("")
@@ -230,7 +263,15 @@ class ReportGenerator:
             if current_annual - projected_annual > 0:
                 lines.append(f"| *Annual Savings* | | ${current_annual - projected_annual:,.2f} |")
             lines.append("")
-        lines.extend(["## Risk Metrics Comparison", ""])
+        lines.extend(self._backtest_markdown(result))
+        lines.extend([
+            "## Risk Metrics Comparison (in-sample)",
+            "",
+            "*Measured on the same history the optimizer was fitted on, so the "
+            "projected column is optimistic. See the backtest for the "
+            "out-of-sample record.*",
+            "",
+        ])
         metrics_display = [
             ("annualized_return", "Annual Return"),
             ("annualized_volatility", "Volatility"),
@@ -258,7 +299,14 @@ class ReportGenerator:
                 diff_str = f"{diff:+.2%}"
             lines.append(f"| {label} | {current_str} | {projected_str} | {diff_str} |")
         lines.extend(["", "## Recommendation", ""])
-        if result.should_rebalance:
+        if not result.optimization_result.success:
+            lines.extend([
+                "**NO RECOMMENDATION**",
+                "",
+                "The optimization did not produce a portfolio, so no trades are proposed.",
+                f"Reason: {result.optimization_result.message}",
+            ])
+        elif result.should_rebalance:
             improvement = (
                 result.projected_metrics.get("sharpe_ratio", 0)
                 - result.current_metrics.get("sharpe_ratio", 0)
@@ -266,19 +314,181 @@ class ReportGenerator:
             lines.extend([
                 "**REBALANCE**",
                 "",
-                f"Portfolio has drifted {result.drift:.1%} from target.",
+                *result.rebalance_reasons,
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio).",
-                f"Expected Sharpe improvement: {improvement:+.3f}",
+                f"In-sample Sharpe change: {improvement:+.3f}",
+                *self._backtest_summary(result),
             ])
         else:
             lines.extend([
                 "**HOLD**",
                 "",
-                f"Current drift ({result.drift:.1%}) is within tolerance. No rebalancing needed.",
+                self._hold_reason(result),
             ])
         lines.append("")
         return "\n".join(lines)
+
+    BACKTEST_METRICS = [
+        ("annualized_return", "Annual Return", "{:.2%}"),
+        ("annualized_volatility", "Volatility", "{:.2%}"),
+        ("sharpe_ratio", "Sharpe Ratio", "{:.3f}"),
+        ("max_drawdown", "Max Drawdown", "{:.2%}"),
+        ("cvar_95", "CVaR (95%)", "{:.2%}"),
+    ]
+
+    @staticmethod
+    def _backtest_dict(result: RebalancingResult) -> dict[str, Any] | None:
+        """Backtest as a JSON-serializable dictionary."""
+        backtest = result.backtest
+        if backtest is None:
+            return None
+        return {
+            "ran": backtest.ran,
+            "message": backtest.message,
+            "start": backtest.start,
+            "end": backtest.end,
+            "days": backtest.n_days,
+            "rebalances": backtest.n_rebalances,
+            "failed_rebalances": backtest.failed_rebalances,
+            "train_days": backtest.train_days,
+            "rebalance_days": backtest.rebalance_days,
+            "average_turnover": backtest.average_turnover,
+            "strategy": backtest.strategy_metrics,
+            "naive_mix": backtest.baseline_metrics,
+            "benchmark": backtest.benchmark_metrics,
+        }
+
+    def _backtest_rows(self, result: RebalancingResult) -> list[tuple[str, str, str, str]]:
+        """Rows of (metric, strategy, naive mix, benchmark) for the backtest."""
+        backtest = result.backtest
+        rows = []
+        for key, label, fmt in self.BACKTEST_METRICS:
+            columns = [
+                fmt.format(metrics[key]) if key in metrics else "-"
+                for metrics in (
+                    backtest.strategy_metrics,
+                    backtest.baseline_metrics,
+                    backtest.benchmark_metrics,
+                )
+            ]
+            rows.append((label, *columns))
+        return rows
+
+    @staticmethod
+    def _backtest_period(result: RebalancingResult) -> str:
+        """One-line description of what the backtest covered."""
+        backtest = result.backtest
+        text = (
+            f"{backtest.n_days} out-of-sample trading days "
+            f"({backtest.start} to {backtest.end}), re-optimized every "
+            f"{backtest.rebalance_days} days ({backtest.n_rebalances} times), "
+            f"average turnover {backtest.average_turnover:.1%} per rebalance."
+        )
+        if backtest.failed_rebalances:
+            text += (
+                f" {backtest.failed_rebalances} re-optimizations failed and "
+                "kept the previous weights."
+            )
+        return text
+
+    @staticmethod
+    def _backtest_summary(result: RebalancingResult) -> list[str]:
+        """Out-of-sample comparison for the recommendation, if available."""
+        backtest = result.backtest
+        if backtest is None or not backtest.ran:
+            return []
+        strategy = backtest.strategy_metrics.get("sharpe_ratio", 0.0)
+        naive = backtest.baseline_metrics.get("sharpe_ratio", 0.0)
+        verdict = "ahead of" if strategy > naive else "behind"
+        return [
+            f"Out of sample, this strategy's Sharpe ratio was {strategy:.3f}, "
+            f"{verdict} {naive:.3f} for a naive mix of the same ETFs."
+        ]
+
+    def _backtest_markdown(self, result: RebalancingResult) -> list[str]:
+        """Backtest section of the markdown report."""
+        backtest = result.backtest
+        if backtest is None:
+            return []
+        lines = ["## Out-of-Sample Backtest", ""]
+        if not backtest.ran:
+            return lines + [f"*{backtest.message}*", ""]
+        lines.extend([
+            self._backtest_period(result),
+            "",
+            "| Metric | Strategy | Naive Mix | Benchmark |",
+            "|--------|----------|-----------|-----------|",
+        ])
+        for row in self._backtest_rows(result):
+            lines.append("| " + " | ".join(row) + " |")
+        lines.extend(["", f"*{backtest.message}*", ""])
+        return lines
+
+    def _print_backtest(self, result: RebalancingResult) -> None:
+        """Print the out-of-sample backtest."""
+        backtest = result.backtest
+        if backtest is None:
+            return
+        if not backtest.ran:
+            self.console.print(f"[yellow]Backtest skipped: {backtest.message}[/yellow]")
+            self.console.print()
+            return
+
+        table = Table(
+            title="Out-of-Sample Backtest",
+            caption=f"{self._backtest_period(result)} {backtest.message}",
+            border_style="blue",
+        )
+        table.add_column("Metric", style="dim")
+        table.add_column("Strategy", justify="right", style="bold")
+        table.add_column("Naive Mix", justify="right")
+        table.add_column("Benchmark", justify="right")
+        for row in self._backtest_rows(result):
+            table.add_row(*row)
+
+        self.console.print(table)
+        self.console.print()
+
+    @staticmethod
+    def _hold_reason(result: RebalancingResult) -> str:
+        """Explain why no rebalancing is recommended."""
+        if result.rebalance_reasons:
+            return (
+                " ".join(result.rebalance_reasons)
+                + " However, no trade is large enough or worth its cost, "
+                "so there is nothing to do."
+            )
+        return (
+            f"Drift of the invested holdings ({result.drift:.1%}) is below the "
+            f"{result.rebalance_threshold:.1%} threshold and uninvested cash "
+            f"({result.idle_cash_weight:.1%}) is below "
+            f"{result.cash_threshold:.1%}. No rebalancing needed."
+        )
+
+    @staticmethod
+    def _shares_text(shares: float) -> str:
+        """Format a share count, keeping the fraction when there is one."""
+        shares = abs(shares)
+        if shares == int(shares):
+            return f"{int(shares):,}"
+        return f"{shares:,.4f}"
+
+    @staticmethod
+    def _target_cash_weight(result: RebalancingResult) -> float:
+        """Share of the target portfolio that is not invested."""
+        invested = sum(w for t, w in result.target_weights.items() if t != "_CASH")
+        return max(0.0, 1.0 - invested)
+
+    @staticmethod
+    def _history_text(result: RebalancingResult) -> str:
+        """Describe the return history the estimates are based on."""
+        if not result.estimation_days:
+            return "N/A"
+        return (
+            f"{result.estimation_days} trading days "
+            f"({result.estimation_start} to {result.estimation_end})"
+        )
 
     def _generate_text(self, result: RebalancingResult) -> None:
         """Generate rich text report.
@@ -314,6 +524,9 @@ class ReportGenerator:
         # Transaction Costs
         self._print_costs(result)
 
+        # Out-of-sample backtest
+        self._print_backtest(result)
+
         # Risk Metrics Comparison
         self._print_metrics(result)
 
@@ -327,8 +540,10 @@ class ReportGenerator:
         table.add_column("Value", style="bold")
 
         table.add_row("Portfolio Value", f"${result.portfolio_value:,.2f}")
-        table.add_row("Current Drift", f"{result.drift:.2%}")
-        table.add_row("Rebalance Threshold", f"{result.drift:.2%}")
+        table.add_row("Drift of Invested Holdings", f"{result.drift:.2%}")
+        table.add_row("Rebalance Threshold", f"{result.rebalance_threshold:.2%}")
+        table.add_row("Uninvested Cash", f"{result.idle_cash_weight:.2%}")
+        table.add_row("Cash Threshold", f"{result.cash_threshold:.2%}")
         table.add_row(
             "Rebalancing Recommended",
             "[green]Yes[/green]" if result.should_rebalance else "[yellow]No[/yellow]",
@@ -342,12 +557,24 @@ class ReportGenerator:
             if result.portfolio_value > 0
             else "N/A",
         )
+        table.add_row("Cash After Trades", f"${result.residual_cash:,.2f}")
         table.add_row(
-            "Residual Cash (from rounding)", f"${result.residual_cash:,.2f}"
+            "Realized Gains from Sales", f"${result.realized_gains:,.2f}"
         )
+        table.add_row("Estimated Tax", f"${result.estimated_tax:,.2f}")
+        table.add_row("History Used", self._history_text(result))
 
         self.console.print(table)
         self.console.print()
+
+        if result.excluded_tickers:
+            excluded = Table(title="Excluded Tickers", border_style="yellow")
+            excluded.add_column("Ticker", style="cyan")
+            excluded.add_column("Reason")
+            for ticker, reason in sorted(result.excluded_tickers.items()):
+                excluded.add_row(ticker, reason)
+            self.console.print(excluded)
+            self.console.print()
 
     def _print_optimization_result(self, result: RebalancingResult) -> None:
         """Print optimization result section."""
@@ -425,12 +652,15 @@ class ReportGenerator:
 
         # Add cash row if present
         cash_current = result.current_weights.get("_CASH", 0.0)
-        if cash_current > 0.001:
+        cash_target = self._target_cash_weight(result)
+        if cash_current > 0.001 or cash_target > 0.001:
+            diff = cash_target - cash_current
+            diff_style = "green" if diff >= 0 else "red"
             table.add_row(
                 "[dim]Cash[/dim]",
                 f"{cash_current:.2%}",
-                "0.00%",
-                f"[red]{-cash_current:+.2%}[/red]",
+                f"{cash_target:.2%}",
+                f"[{diff_style}]{diff:+.2%}[/{diff_style}]",
             )
 
         self.console.print(table)
@@ -455,7 +685,7 @@ class ReportGenerator:
 
         for trade in sorted_trades:
             action = "[green]BUY[/green]" if trade.is_buy else "[red]SELL[/red]"
-            shares_text = f"{abs(int(trade.shares)):,}"
+            shares_text = self._shares_text(trade.shares)
 
             table.add_row(
                 action,
@@ -541,7 +771,11 @@ class ReportGenerator:
 
     def _print_metrics(self, result: RebalancingResult) -> None:
         """Print risk metrics comparison."""
-        table = Table(title="Risk Metrics Comparison", border_style="blue")
+        table = Table(
+            title="Risk Metrics Comparison (in-sample)",
+            caption="Same history the optimizer was fitted on; projected is optimistic",
+            border_style="blue",
+        )
         table.add_column("Metric", style="dim")
         table.add_column("Current", justify="right")
         table.add_column("Projected", justify="right")
@@ -597,7 +831,18 @@ class ReportGenerator:
 
     def _print_recommendation(self, result: RebalancingResult) -> None:
         """Print final recommendation."""
-        if result.should_rebalance:
+        if not result.optimization_result.success:
+            message = Text()
+            message.append("Recommendation: ", style="bold")
+            message.append("NO RECOMMENDATION\n\n", style="bold red")
+            message.append(
+                "The optimization did not produce a portfolio, "
+                "so no trades are proposed.\n"
+            )
+            message.append(f"Reason: {result.optimization_result.message}")
+
+            self.console.print(Panel(message, border_style="red"))
+        elif result.should_rebalance:
             improvement = (
                 result.projected_metrics.get("sharpe_ratio", 0)
                 - result.current_metrics.get("sharpe_ratio", 0)
@@ -606,22 +851,22 @@ class ReportGenerator:
             message = Text()
             message.append("Recommendation: ", style="bold")
             message.append("REBALANCE\n\n", style="bold green")
-            message.append(f"Your portfolio has drifted {result.drift:.1%} from target.\n")
+            for reason in result.rebalance_reasons:
+                message.append(f"{reason}\n")
             message.append(
                 f"Transaction cost: ${result.total_transaction_cost:.2f} "
                 f"({result.total_transaction_cost / result.portfolio_value * 100:.3f}% of portfolio)\n"
             )
-            message.append(f"Expected Sharpe improvement: {improvement:+.3f}")
+            message.append(f"In-sample Sharpe change: {improvement:+.3f}")
+            for line in self._backtest_summary(result):
+                message.append(f"\n{line}")
 
             self.console.print(Panel(message, border_style="green"))
         else:
             message = Text()
             message.append("Recommendation: ", style="bold")
             message.append("HOLD\n\n", style="bold yellow")
-            message.append(
-                f"Current drift ({result.drift:.1%}) is within tolerance.\n"
-            )
-            message.append("No rebalancing needed at this time.")
+            message.append(self._hold_reason(result))
 
             self.console.print(Panel(message, border_style="yellow"))
 

@@ -6,7 +6,7 @@ A sophisticated robo-advisor CLI tool for rebalancing ETF and stock portfolios u
 
 - **Multiple Optimization Strategies**
   - Mean-Variance (Markowitz) optimization with max Sharpe ratio or risk aversion modes
-  - Risk Parity for equal risk contribution across assets
+  - Risk Parity with equal risk per asset class, split equally among the ETFs in each class
   - Minimum CVaR (Conditional Value at Risk) for tail risk optimization
 
 - **Comprehensive Risk Metrics**
@@ -19,6 +19,7 @@ A sophisticated robo-advisor CLI tool for rebalancing ETF and stock portfolios u
   - Bid-ask spread estimation
   - Market impact modeling for large orders
   - Minimum trade size filtering
+  - Whole-share orders sized to the cash available, so the trade list never overspends
 
 - **Best Practices**
   - ETF expense ratio consideration
@@ -38,6 +39,21 @@ uv sync
 
 ## Quick Start
 
+With [just](https://github.com/casey/just):
+
+```bash
+just web            # the web app, on data/portfolio.json and data/etfs.json
+just sample         # the CLI on the sample portfolio
+just rebalance      # the CLI on your data (mean-variance); also risk-parity, min-cvar
+just compare        # all three strategies, one after the other
+just allocation="equity:0.6,bond:0.4" risk-parity --target-volatility 0.12
+just test
+```
+
+`just --list` shows every recipe. Extra flags after a recipe go to the command.
+
+Without it:
+
 ```bash
 # Basic rebalancing with 80% equity, 20% bonds
 python main.py \
@@ -45,6 +61,124 @@ python main.py \
   --etfs data/sample_etfs.json \
   --allocation "equity:0.8,bond:0.2"
 ```
+
+## Web App
+
+For periodic rebalancing there is a local web app. Each rebalance is a
+**plan** that goes from market research to an order list, one step at a time,
+with Claude Code doing the research and you deciding at every step.
+
+```bash
+just web      # or: uv run polena-web --portfolio data/portfolio.json
+```
+
+It opens at http://127.0.0.1:8377 and is reachable from this machine only.
+The band at the top shows when the next rebalance is due; **History** lists
+every recorded plan with the orders that were placed.
+
+### A plan, step by step
+
+Each step ends with a *Next* button. Every choice is saved as you make it, so
+you can close the page and resume the plan later from **Plans**.
+
+1. **Research.** Claude Code runs the deep-research skill (and any other
+   installed skills you add) on the macro picture and market trends, starting
+   from Polena's own signals. It writes a report and proposes one or two
+   **core** ideas (the broad base, covering the target asset classes) and up
+   to six **tilts** (smaller positions on a trend), each with a thesis, risks,
+   a confidence and sources. Takes 10 to 30 minutes.
+2. **Ideas.** Mark each idea selected, undecided or rejected and leave a note
+   for Claude on any idea or on the whole list. *Revise the ideas with my
+   notes* sends them back to Claude, which keeps your decisions on the ideas
+   that stay. *Next* asks Claude for ETFs.
+3. **ETFs.** While Claude works, the page shows its live log. For each
+   selected idea it proposes up to five US-listed ETFs with different
+   exposures, each with its reason. Every proposed ETF starts ticked: it is a
+   candidate, and the optimizer decides how much of each to hold, including
+   none. Untick the ones you do not want held. Polena adds fund facts (fee,
+   size, daily trading, history) and a score, and flags two ETFs of an idea
+   that move almost alike: above the duplicate cut-off (0.95) the optimizer
+   keeps only one of them. Set each idea's weight limits (for example at most
+   5% for a tilt). If you change your ideas or notes later, *Ask Claude
+   again* refreshes the list and keeps your ticks.
+4. **Parameters.** Holdings and cash, the target allocation, the strategy and
+   every optimization parameter the command line accepts. Each idea becomes a
+   **sleeve**; problems that would make the optimization impossible (an asset
+   class with no ETF, limits that cannot add up) are listed before you run it.
+5. **Allocation.** *Optimize* runs the engine on the ticked ETFs only: the
+   verdict (rebalance, hold or no recommendation), the proposed portfolio by
+   ETF and sleeve, risk and return against the current portfolio, and the
+   out-of-sample backtest. *Ask Claude to assess* gets a second opinion
+   before you trade: Claude reads the whole plan (research, ideas and notes,
+   ETFs with their facts, parameters) with this allocation, its risk figures
+   and backtest, and answers with a verdict (sound, worth adjusting,
+   rethink), what holds up, and concerns ranked by severity, each linking to
+   the step where you would change it. Nothing in the plan changes; a new
+   allocation marks the assessment as being of an earlier one.
+6. **Orders.** Buy and sell: tick each order once it is filled, correcting
+   shares or price if they differed, then *Record session*. Recording rewrites
+   the portfolio file with the new holdings, cost basis and cash, and closes
+   the plan.
+
+Editing an earlier step moves the plan back to it: later results stay visible
+but must be redone (for example, a changed note makes Claude's ETFs stale).
+*New plan from the latest research* starts a plan from the research of the
+last 15 days without running Claude again.
+
+### Where things are saved
+
+```
+data/
+├── polena_state.json     # last parameters, open order list, history (--state)
+├── polena_cache.json     # signals, fund facts, skill list: reused for 15 days
+└── plans/<date-time>/    # one folder per plan (--plans)
+    ├── plan.json         # every step's choices and results
+    ├── etfs.json         # the ETF list the optimizer used
+    ├── research/         # Claude's research run: context.json, report, notes, events.jsonl
+    ├── etfs/             # Claude's ETF run, same layout
+    └── review/           # Claude's assessment of the allocation, same layout
+```
+
+The `--etfs` file is not used by the plans; the command line keeps using it.
+
+### Claude Code under the hood
+
+Polena calls the `claude` command line (Claude Code, signed in) headless, with
+three skills bundled in `robo_advisor/research/claude_plugin/`: `polena:ideas`
+for the research, `polena:etfs` for the ETFs and `polena:review` for the
+assessment of an allocation. Each run reads a context file Polena writes in
+the run's folder: the signals, the target allocation, the tickers you hold
+(no amounts), and your ideas, decisions and notes. The assessment also reads
+the allocation, with weights, trades and costs as fractions of the portfolio
+and its size only as a band ("under $25k"). Each answer is checked against a
+JSON schema.
+
+- Claude may search the web, start research subagents and write inside the
+  run's folder. It cannot run commands or write anywhere else; anything else
+  is refused, because nobody is there to approve it.
+- The page shows what the researchers are doing while they work, and *Stop*
+  ends the run. One Claude run at a time.
+- Each run stops at the spending cap you set (default $10, as Claude Code
+  counts usage; on a subscription it counts against your usage limits).
+- "Also use these skills" searches the skills installed in Claude Code; those
+  about markets (for example from
+  [claude-trading-skills](https://github.com/tradermonty/claude-trading-skills))
+  are suggested.
+- Use `--claude` to point Polena at another `claude` binary.
+
+Polena's own signals: a macro regime read from six ETF ratios (equal-weight
+against cap-weight, long against short Treasuries, high-yield against
+investment-grade, small against large caps, stocks against bonds,
+discretionary against staples), and a scan of 35 themes, each measured by one
+ETF over one, three and six months. Both describe the past year and are not
+forecasts; the regime method is adapted from the macro-regime-detector skill
+in claude-trading-skills.
+
+A **sleeve** is a group of ETFs with a minimum and a maximum on their combined
+weight. Sleeves sit across asset classes, may overlap, and are enforced by
+every optimizer alongside the asset class targets. Two correlated ETFs in
+different sleeves are both kept. Within one sleeve, a near-duplicate is still
+dropped.
 
 ## Usage
 
@@ -70,7 +204,19 @@ python main.py \
 |----------|---------|-------------|
 | `--risk-free-rate` | 0.05 | Annual risk-free rate |
 | `--lookback-years` | 3 | Years of historical data for analysis |
+| `--min-history-days` | 252 | Minimum trading days of history an ETF needs to be optimized. Younger ETFs are excluded and listed in the report, so they cannot shorten the history used for the others |
 | `--cvar-confidence` | 0.95 | CVaR confidence level (e.g., 0.95 for 95%) |
+
+| `--max-correlation` | 0.95 | ETFs correlated above this with a preferred ETF are treated as duplicates and excluded (listed in the report). Preference goes to required tickers, then current holdings, then lower expense ratio and higher volume. `1.0` disables |
+
+#### Estimation Parameters
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--return-estimator` | `shrunk` | `shrunk` blends historical mean returns with a prior in which every asset has the same Sharpe ratio; `historical` uses the raw means |
+| `--prior-sharpe` | 0.3 | Annual Sharpe ratio assumed by the return prior |
+| `--prior-years` | 10 | Years of data the return prior is worth. The prior gets weight `prior_years / (prior_years + years of history)`, so higher values trust historical means less |
+| `--no-covariance-shrinkage` | off | Use the raw sample covariance instead of Ledoit-Wolf correlation shrinkage |
 
 #### Mean-Variance Parameters
 
@@ -83,13 +229,14 @@ python main.py \
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--target-volatility` | None | Target annualized volatility |
+| `--target-volatility` | None | Target annualized volatility. If the risk parity portfolio is more volatile, it is scaled down and the rest held as cash. Leverage is never used, so a target above the portfolio's volatility changes nothing |
 
 #### CVaR Parameters
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--min-expected-return` | 0.0 | Minimum expected annual return constraint |
+| `--cvar-min-tail-obs` | 20 | Minimum days that must fall in the CVaR tail. At 95% confidence this needs 400 days of history; with less the optimization is refused instead of fitting a handful of bad days |
 
 #### Transaction Cost Parameters
 
@@ -98,15 +245,37 @@ python main.py \
 | `--commission-per-trade` | 0.0 | Fixed commission per trade ($) |
 | `--spread-bps` | 5.0 | Estimated bid-ask spread (basis points) |
 | `--min-trade-value` | 100.0 | Minimum trade size ($) |
+| `--tax-rate` | 0.0 | Tax rate on realized capital gains, applied to each holding's gain over its cost basis. Use 0 for a tax-advantaged account |
+| `--cost-horizon-years` | 1.0 | Years over which one-off trading costs and taxes are spread when weighed against annual expected return. Longer horizons make trading cheaper relative to its benefit |
+| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they remain candidates and are sold only if it is worth the cost |
+
+Mean-Variance and Minimum CVaR start from the current portfolio: the spread on every trade and the tax on selling a holding at a gain are subtracted from the objective, so a trade happens only when its benefit exceeds its cost. Risk Parity has no return objective to weigh costs against and ignores them. A holding with too little history to optimize is left untouched.
+
+#### Backtest Parameters
+
+Every run includes a walk-forward backtest. The strategy is re-optimized at each rebalance date using only the data available up to that date, then held until the next one. The resulting out-of-sample returns are compared with a naive mix (each asset class at its target, split equally among its ETFs) rebalanced on the same dates at the same cost, and with the benchmark. The risk metrics elsewhere in the report are in-sample: they describe the same days the optimizer was fitted on.
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--no-backtest` | off | Skip the backtest |
+| `--backtest-train-days` | 252 | History required before the first backtest optimization. The backtest needs more history than this to have anything to test, so use `--lookback-years` of 3 or more |
+| `--backtest-rebalance-days` | 63 | Trading days between backtest rebalances |
 
 #### Constraint Parameters
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--rebalance-threshold` | 0.05 | Minimum drift to trigger rebalancing |
+| `--rebalance-threshold` | 0.05 | Minimum drift that triggers rebalancing. Drift is the largest gap between the asset class mix of the invested holdings (cash excluded) and the target mix |
+| `--cash-threshold` | 0.02 | Minimum share of the portfolio in uninvested cash that triggers investing it, independently of drift |
 | `--allocation-tolerance` | 0.05 | Allowed deviation from target allocation |
-| `--min-position-weight` | 0.0 | Minimum weight for any position |
-| `--max-position-weight` | 1.0 | Maximum weight for any position |
+| `--min-position-weight` | 0.0 | Minimum weight of any position held. Positions that would be smaller are dropped and the rest re-optimized |
+| `--max-position-weight` | 0.25 | Maximum weight for any position. Needs enough ETFs per asset class to reach each target (e.g. at least 4 equity ETFs for 80% equity) |
+| `--min-positions` | 1 | Minimum number of positions to hold |
+| `--max-positions` | unlimited | Maximum number of positions. The smallest are dropped until the limit is met |
+| `--require` | none | Comma-separated tickers that must be held |
+| `--exclude` | none | Comma-separated tickers that must not be held |
+| `--report-dir` | output | Folder for `report_MM_YYYY.json` and `.md`; a later run in the same month replaces them |
+| `--sleeves` | none | JSON file of sleeves, e.g. `[{"name": "Japan", "tickers": ["EWJ"], "min": 0, "max": 0.05}]`. Each bounds the combined weight of its ETFs; the tickers must also be in `--etfs` |
 
 #### Output
 
@@ -238,10 +407,13 @@ The following asset classes are supported:
 ```
 robo_advisor/
 ├── models/           # Data models (Portfolio, ETFUniverse, Constraints)
-├── data/             # Data fetching (yfinance integration)
-├── analytics/        # Risk metrics and return calculations
-├── optimization/     # Portfolio optimizers
-├── costs/            # Transaction cost modeling
+├── data/             # Data fetching (yfinance) and estimation window selection
+├── analytics/        # Risk metrics, returns, shrinkage estimators, duplicate detection
+├── optimization/     # Portfolio optimizers (convex programs solved with cvxpy)
+├── costs/            # Transaction cost modeling and whole-share trade sizing
+├── research/         # Signals, ETF scoring and the Claude Code runner and skills
+├── web/              # Local web app: plans from research to orders
+├── backtest.py       # Walk-forward out-of-sample backtest
 ├── engine.py         # Orchestration engine
 └── report.py         # Report generation
 ```
@@ -316,18 +488,20 @@ The optimizer supports two modes:
 
 #### Description
 
-Risk Parity allocates portfolio weights so that each asset contributes equally to total portfolio risk. Rather than focusing on dollar amounts or target returns, it equalizes the risk contribution of each holding.
+Risk Parity allocates portfolio weights so that risk, rather than dollars, is spread evenly. Risk is budgeted in two levels: asset classes share portfolio risk equally, and within a class each ETF contributes the same share of that class's risk. Listing five technology funds therefore does not give technology five times the risk budget.
 
 The risk contribution of asset i is: `RC_i = w_i × (Σw)_i / σ_portfolio`
 
 Risk parity seeks: `RC_equity = RC_bonds = RC_commodities = ...`
 
+The `--allocation` band and position caps still apply as hard constraints. With a band such as 80% equity ± 5%, equal risk across classes is not reachable, and the result sits at the edge of the band closest to it.
+
 #### How It Works
 
 1. Calculates the covariance matrix of asset returns
 2. For any weight allocation, computes each asset's marginal risk contribution
-3. Finds weights where each asset contributes the same amount of risk to the portfolio
-4. Optionally scales to a target volatility level
+3. Solves the convex risk budgeting problem (minimize `½ y'Σy − Σ bᵢ log yᵢ`), which has a unique solution
+4. Optionally scales down to a target volatility by holding cash
 
 #### Pros
 

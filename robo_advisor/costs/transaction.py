@@ -216,117 +216,97 @@ class TransactionCostModel:
 
     def calculate_rebalancing_trades(
         self,
-        current_weights: dict[str, float],
+        current_shares: dict[str, float],
         target_weights: dict[str, float],
         portfolio_value: float,
         prices: dict[str, float],
+        cash: float,
     ) -> tuple[list[TradeOrder], float]:
-        """Calculate trades needed to rebalance portfolio.
+        """Calculate whole-share trades that the available cash can pay for.
 
-        Shares are rounded to the nearest integer since fractional shares
-        cannot be traded for most ETFs.
+        Rounding each ticker separately can ask for more cash than there is.
+        Instead, every position is first rounded down to whole shares, and
+        the cash left over is then spent one share at a time on whichever
+        ticker is furthest below its target. Trades smaller than
+        ``min_trade_value`` are skipped and the rest is recomputed around
+        the positions that stay put. Transaction costs are paid from cash,
+        which never goes negative.
 
         Args:
-            current_weights: Current portfolio weights.
+            current_shares: Shares currently held, by ticker.
             target_weights: Target portfolio weights.
-            portfolio_value: Total portfolio value (excluding cash).
+            portfolio_value: Total portfolio value including cash.
             prices: Current prices by ticker.
+            cash: Cash currently available.
 
         Returns:
-            Tuple of (list of trade orders, residual cash from rounding).
+            Tuple of (trade orders, cash left after the trades and their costs).
         """
-        orders = []
-        total_target_value = 0.0
-        total_actual_value = 0.0
-
-        # Get all tickers
-        all_tickers = set(current_weights.keys()) | set(target_weights.keys())
-        all_tickers.discard("_CASH")  # Exclude cash
-
-        for ticker in all_tickers:
-            current_weight = current_weights.get(ticker, 0.0)
-            target_weight = target_weights.get(ticker, 0.0)
-
-            weight_diff = target_weight - current_weight
-            value_diff = weight_diff * portfolio_value
-
-            if abs(value_diff) < 0.01:
-                continue
-
-            price = prices.get(ticker, 0.0)
-            if price <= 0:
-                continue
-
-            # Round to nearest integer (can't buy fractional shares)
-            exact_shares = value_diff / price
-            shares = round(exact_shares)
-
-            # Track target vs actual values for residual calculation
-            total_target_value += abs(value_diff)
-            total_actual_value += abs(shares * price)
-
-            if shares == 0:
-                continue
-
-            orders.append(
-                TradeOrder(
-                    ticker=ticker,
-                    shares=float(shares),
-                    price=price,
-                )
-            )
-
-        # Residual cash is the difference between target and actual trade values
-        # Positive residual means cash left over, negative means we'd need more cash
-        residual_cash = total_target_value - total_actual_value
-
-        return orders, residual_cash
-
-    def net_benefit_of_rebalancing(
-        self,
-        current_weights: dict[str, float],
-        target_weights: dict[str, float],
-        portfolio_value: float,
-        prices: dict[str, float],
-        expected_return_improvement: float,
-        holding_period_years: float = 1.0,
-    ) -> dict[str, float]:
-        """Analyze whether rebalancing is worth the transaction costs.
-
-        Args:
-            current_weights: Current portfolio weights.
-            target_weights: Target portfolio weights.
-            portfolio_value: Total portfolio value.
-            prices: Current prices.
-            expected_return_improvement: Expected improvement in annual return.
-            holding_period_years: Expected holding period.
-
-        Returns:
-            Dictionary with cost-benefit analysis.
-        """
-        orders, _ = self.calculate_rebalancing_trades(
-            current_weights, target_weights, portfolio_value, prices
+        tickers = sorted(
+            (set(current_shares) | {t for t, w in target_weights.items() if w > 0})
+            - {"_CASH"}
         )
-        orders = self.filter_small_trades(orders)
-        _, total_cost = self.calculate_total_costs(orders)
-
-        # Expected benefit from improved allocation
-        expected_benefit = (
-            portfolio_value * expected_return_improvement * holding_period_years
-        )
-
-        return {
-            "transaction_cost": total_cost,
-            "expected_benefit": expected_benefit,
-            "net_benefit": expected_benefit - total_cost,
-            "cost_as_pct_of_portfolio": total_cost / portfolio_value * 100
-            if portfolio_value > 0
-            else 0,
-            "breakeven_holding_period": total_cost
-            / (portfolio_value * expected_return_improvement)
-            if expected_return_improvement > 0
-            else float("inf"),
-            "recommend_rebalance": expected_benefit > total_cost,
+        # A ticker without a price cannot be traded and keeps its position.
+        tradable = [t for t in tickers if prices.get(t, 0.0) > 0]
+        held = {t: float(current_shares.get(t, 0.0)) for t in tradable}
+        target_value = {
+            t: max(0.0, target_weights.get(t, 0.0)) * portfolio_value for t in tradable
         }
 
+        def orders_for(shares: dict[str, float]) -> list[TradeOrder]:
+            return [
+                TradeOrder(ticker=t, shares=shares[t] - held[t], price=prices[t])
+                for t in tradable
+                if abs(shares[t] - held[t]) > 1e-9
+            ]
 
+        def cash_after(shares: dict[str, float]) -> float:
+            orders = orders_for(shares)
+            spent = sum(o.shares * o.price for o in orders)
+            return cash - spent - self.calculate_total_costs(orders)[1]
+
+        def shortfall(shares: dict[str, float], ticker: str) -> float:
+            return target_value[ticker] - shares[ticker] * prices[ticker]
+
+        frozen: set[str] = set()
+        while True:
+            shares = dict(held)
+            active = [t for t in tradable if t not in frozen]
+            for t in active:
+                # A position being closed is sold in full, fraction included.
+                if target_value[t] <= 0:
+                    shares[t] = 0.0
+                else:
+                    shares[t] = float(int(target_value[t] / prices[t] + 1e-9))
+
+            # Spend what is left on the tickers furthest below target.
+            while True:
+                affordable = []
+                for t in active:
+                    gap = shortfall(shares, t)
+                    if gap < prices[t] / 2:
+                        continue
+                    trial = dict(shares)
+                    trial[t] += 1.0
+                    if cash_after(trial) >= 0:
+                        affordable.append((gap, t))
+                if not affordable:
+                    break
+                shares[max(affordable)[1]] += 1.0
+
+            # Positions held above target because their trade was skipped can
+            # leave too little cash. Trim the buys closest to their target.
+            while cash_after(shares) < 0:
+                buys = [t for t in active if shares[t] - held[t] >= 1.0]
+                if not buys:
+                    break
+                shares[min(buys, key=lambda t: shortfall(shares, t))] -= 1.0
+
+            too_small = {
+                o.ticker for o in orders_for(shares) if o.value < self.min_trade_value
+            }
+            if not too_small:
+                break
+            frozen |= too_small
+
+        return orders_for(shares), cash_after(shares)
