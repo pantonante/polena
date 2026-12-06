@@ -176,6 +176,7 @@ class RebalancingEngine:
                 risk_free_rate=self.risk_free_rate,
                 confidence_level=kwargs.get("confidence_level", self.cvar_confidence),
                 min_expected_return=kwargs.get("min_expected_return", 0.0),
+                min_tail_observations=kwargs.get("min_tail_observations", 20),
                 **self.estimator_params,
             )
         else:

@@ -167,6 +167,15 @@ Examples:
         default=0.0,
         help="Minimum expected annual return constraint (default: 0.0)",
     )
+    parser.add_argument(
+        "--cvar-min-tail-obs",
+        type=int,
+        default=20,
+        help=(
+            "Minimum days that must fall in the CVaR tail; with fewer the "
+            "optimization is refused (default: 20)"
+        ),
+    )
 
     # Transaction cost parameters
     parser.add_argument(
@@ -283,6 +292,7 @@ def main() -> int:
         elif args.optimizer == "min_cvar":
             optimizer_params["confidence_level"] = args.cvar_confidence
             optimizer_params["min_expected_return"] = args.min_expected_return
+            optimizer_params["min_tail_observations"] = args.cvar_min_tail_obs
 
         # Run rebalancing
         console.print("[cyan]Starting portfolio analysis...[/cyan]")

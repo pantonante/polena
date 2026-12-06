@@ -26,6 +26,7 @@ class MinCVaROptimizer(BaseOptimizer):
     Attributes:
         confidence_level: Confidence level for CVaR (e.g., 0.95).
         min_expected_return: Minimum expected return constraint.
+        min_tail_observations: Minimum tail scenarios required to optimize.
     """
 
     def __init__(
@@ -34,6 +35,7 @@ class MinCVaROptimizer(BaseOptimizer):
         trading_days_per_year: int = 252,
         confidence_level: float = 0.95,
         min_expected_return: float = 0.0,
+        min_tail_observations: int = 20,
         return_estimator: str = "shrunk",
         shrink_covariance: bool = True,
         prior_sharpe: float = 0.3,
@@ -46,6 +48,8 @@ class MinCVaROptimizer(BaseOptimizer):
             trading_days_per_year: Trading days for annualization.
             confidence_level: CVaR confidence level (e.g., 0.95 for 95% CVaR).
             min_expected_return: Minimum expected annual return constraint.
+            min_tail_observations: Minimum number of scenarios that must fall
+                in the tail for the CVaR estimate to be trusted.
             return_estimator: 'shrunk' or 'historical' expected returns.
             shrink_covariance: Whether to shrink the covariance estimate.
             prior_sharpe: Annual Sharpe ratio assumed by the return prior.
@@ -61,6 +65,7 @@ class MinCVaROptimizer(BaseOptimizer):
         )
         self.confidence_level = confidence_level
         self.min_expected_return = min_expected_return
+        self.min_tail_observations = min_tail_observations
 
         if not CVXPY_AVAILABLE:
             raise ImportError(
@@ -101,6 +106,32 @@ class MinCVaROptimizer(BaseOptimizer):
         filtered_returns = returns[tickers]
         return_matrix = filtered_returns.values  # T x n_assets
         n_scenarios = return_matrix.shape[0]
+
+        # CVaR is the average of the worst (1 - confidence) share of the
+        # scenarios. With too few of them the optimizer fits a handful of
+        # specific bad days rather than the tail of the distribution.
+        tail_observations = int(
+            np.floor((1.0 - self.confidence_level) * n_scenarios + 1e-9)
+        )
+        if tail_observations < self.min_tail_observations:
+            needed_days = int(
+                np.ceil(self.min_tail_observations / (1.0 - self.confidence_level))
+            )
+            return OptimizationResult(
+                weights={},
+                expected_return=0.0,
+                expected_volatility=0.0,
+                sharpe_ratio=0.0,
+                success=False,
+                message=(
+                    f"Too little data for CVaR at {self.confidence_level:.0%}: "
+                    f"{n_scenarios} days leave {tail_observations} tail "
+                    f"observations, {self.min_tail_observations} required. "
+                    f"Use at least {needed_days} days of history (raise "
+                    f"--lookback-years or --min-history-days) or lower "
+                    f"--cvar-confidence."
+                ),
+            )
 
         # Annualized expected returns for constraint
         ann_exp_returns = self._expected_returns(filtered_returns).values
@@ -240,7 +271,8 @@ class MinCVaROptimizer(BaseOptimizer):
             sharpe_ratio=sharpe,
             success=True,
             message=f"MinCVaR optimization converged. "
-            f"Daily CVaR({self.confidence_level:.0%}): {-optimal_cvar:.4%}",
+            f"Daily CVaR({self.confidence_level:.0%}): {-optimal_cvar:.4%} "
+            f"from {tail_observations} tail observations",
         )
 
 

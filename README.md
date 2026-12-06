@@ -100,6 +100,7 @@ python main.py \
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--min-expected-return` | 0.0 | Minimum expected annual return constraint |
+| `--cvar-min-tail-obs` | 20 | Minimum days that must fall in the CVaR tail. At 95% confidence this needs 400 days of history; with less the optimization is refused instead of fitting a handful of bad days |
 
 #### Transaction Cost Parameters
 
