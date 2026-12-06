@@ -31,6 +31,10 @@ class RiskParityOptimizer(BaseOptimizer):
         risk_free_rate: float = 0.05,
         trading_days_per_year: int = 252,
         target_volatility: float | None = None,
+        return_estimator: str = "shrunk",
+        shrink_covariance: bool = True,
+        prior_sharpe: float = 0.3,
+        prior_years: float = 10.0,
     ) -> None:
         """Initialize Risk Parity optimizer.
 
@@ -38,8 +42,19 @@ class RiskParityOptimizer(BaseOptimizer):
             risk_free_rate: Annual risk-free rate.
             trading_days_per_year: Trading days for annualization.
             target_volatility: Optional target annualized volatility.
+            return_estimator: 'shrunk' or 'historical' expected returns.
+            shrink_covariance: Whether to shrink the covariance estimate.
+            prior_sharpe: Annual Sharpe ratio assumed by the return prior.
+            prior_years: Years of data the return prior is worth.
         """
-        super().__init__(risk_free_rate, trading_days_per_year)
+        super().__init__(
+            risk_free_rate,
+            trading_days_per_year,
+            return_estimator=return_estimator,
+            shrink_covariance=shrink_covariance,
+            prior_sharpe=prior_sharpe,
+            prior_years=prior_years,
+        )
         self.target_volatility = target_volatility
 
     def _risk_contribution(
@@ -120,8 +135,8 @@ class RiskParityOptimizer(BaseOptimizer):
 
         # Calculate annualized statistics
         filtered_returns = returns[tickers]
-        exp_returns = self._annualize_returns(filtered_returns).values
-        cov_matrix = self._annualize_covariance(filtered_returns).values
+        exp_returns = self._expected_returns(filtered_returns).values
+        cov_matrix = self._covariance(filtered_returns).values
 
         # Initial weights (equal weight)
         x0 = np.ones(n_assets) / n_assets

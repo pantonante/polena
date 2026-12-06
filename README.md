@@ -73,6 +73,15 @@ python main.py \
 | `--min-history-days` | 252 | Minimum trading days of history an ETF needs to be optimized. Younger ETFs are excluded and listed in the report, so they cannot shorten the history used for the others |
 | `--cvar-confidence` | 0.95 | CVaR confidence level (e.g., 0.95 for 95%) |
 
+#### Estimation Parameters
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--return-estimator` | `shrunk` | `shrunk` blends historical mean returns with a prior in which every asset has the same Sharpe ratio; `historical` uses the raw means |
+| `--prior-sharpe` | 0.3 | Annual Sharpe ratio assumed by the return prior |
+| `--prior-years` | 10 | Years of data the return prior is worth. The prior gets weight `prior_years / (prior_years + years of history)`, so higher values trust historical means less |
+| `--no-covariance-shrinkage` | off | Use the raw sample covariance instead of Ledoit-Wolf correlation shrinkage |
+
 #### Mean-Variance Parameters
 
 | Argument | Default | Description |

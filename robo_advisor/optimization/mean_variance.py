@@ -26,6 +26,10 @@ class MeanVarianceOptimizer(BaseOptimizer):
         trading_days_per_year: int = 252,
         risk_aversion: float = 1.0,
         mode: str = "max_sharpe",
+        return_estimator: str = "shrunk",
+        shrink_covariance: bool = True,
+        prior_sharpe: float = 0.3,
+        prior_years: float = 10.0,
     ) -> None:
         """Initialize Mean-Variance optimizer.
 
@@ -34,8 +38,19 @@ class MeanVarianceOptimizer(BaseOptimizer):
             trading_days_per_year: Trading days for annualization.
             risk_aversion: Risk aversion coefficient (higher = more conservative).
             mode: 'max_sharpe' or 'risk_aversion'.
+            return_estimator: 'shrunk' or 'historical' expected returns.
+            shrink_covariance: Whether to shrink the covariance estimate.
+            prior_sharpe: Annual Sharpe ratio assumed by the return prior.
+            prior_years: Years of data the return prior is worth.
         """
-        super().__init__(risk_free_rate, trading_days_per_year)
+        super().__init__(
+            risk_free_rate,
+            trading_days_per_year,
+            return_estimator=return_estimator,
+            shrink_covariance=shrink_covariance,
+            prior_sharpe=prior_sharpe,
+            prior_years=prior_years,
+        )
         self.risk_aversion = risk_aversion
         self.mode = mode
 
@@ -70,8 +85,8 @@ class MeanVarianceOptimizer(BaseOptimizer):
 
         # Calculate annualized statistics
         filtered_returns = returns[tickers]
-        exp_returns = self._annualize_returns(filtered_returns).values
-        cov_matrix = self._annualize_covariance(filtered_returns).values
+        exp_returns = self._expected_returns(filtered_returns).values
+        cov_matrix = self._covariance(filtered_returns).values
 
         # Initial weights (equal weight)
         x0 = np.ones(n_assets) / n_assets

@@ -34,6 +34,10 @@ class MinCVaROptimizer(BaseOptimizer):
         trading_days_per_year: int = 252,
         confidence_level: float = 0.95,
         min_expected_return: float = 0.0,
+        return_estimator: str = "shrunk",
+        shrink_covariance: bool = True,
+        prior_sharpe: float = 0.3,
+        prior_years: float = 10.0,
     ) -> None:
         """Initialize MinCVaR optimizer.
 
@@ -42,8 +46,19 @@ class MinCVaROptimizer(BaseOptimizer):
             trading_days_per_year: Trading days for annualization.
             confidence_level: CVaR confidence level (e.g., 0.95 for 95% CVaR).
             min_expected_return: Minimum expected annual return constraint.
+            return_estimator: 'shrunk' or 'historical' expected returns.
+            shrink_covariance: Whether to shrink the covariance estimate.
+            prior_sharpe: Annual Sharpe ratio assumed by the return prior.
+            prior_years: Years of data the return prior is worth.
         """
-        super().__init__(risk_free_rate, trading_days_per_year)
+        super().__init__(
+            risk_free_rate,
+            trading_days_per_year,
+            return_estimator=return_estimator,
+            shrink_covariance=shrink_covariance,
+            prior_sharpe=prior_sharpe,
+            prior_years=prior_years,
+        )
         self.confidence_level = confidence_level
         self.min_expected_return = min_expected_return
 
@@ -88,10 +103,10 @@ class MinCVaROptimizer(BaseOptimizer):
         n_scenarios = return_matrix.shape[0]
 
         # Annualized expected returns for constraint
-        ann_exp_returns = self._annualize_returns(filtered_returns).values
+        ann_exp_returns = self._expected_returns(filtered_returns).values
 
         # Covariance for post-optimization statistics
-        cov_matrix = self._annualize_covariance(filtered_returns).values
+        cov_matrix = self._covariance(filtered_returns).values
 
         # CVaR parameter
         alpha = self.confidence_level

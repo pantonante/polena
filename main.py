@@ -99,6 +99,38 @@ Examples:
         ),
     )
 
+    # Estimation parameters
+    parser.add_argument(
+        "--return-estimator",
+        type=str,
+        choices=["shrunk", "historical"],
+        default="shrunk",
+        help=(
+            "Expected returns: 'shrunk' blends historical means with an "
+            "equal-Sharpe prior, 'historical' uses raw means (default: shrunk)"
+        ),
+    )
+    parser.add_argument(
+        "--prior-sharpe",
+        type=float,
+        default=0.3,
+        help="Annual Sharpe ratio assumed by the return prior (default: 0.3)",
+    )
+    parser.add_argument(
+        "--prior-years",
+        type=float,
+        default=10.0,
+        help=(
+            "Years of data the return prior is worth; higher trusts "
+            "historical means less (default: 10)"
+        ),
+    )
+    parser.add_argument(
+        "--no-covariance-shrinkage",
+        action="store_true",
+        help="Use the raw sample covariance instead of Ledoit-Wolf shrinkage",
+    )
+
     # Mean-Variance parameters
     parser.add_argument(
         "--risk-aversion",
@@ -234,6 +266,10 @@ def main() -> int:
             min_trade_value=args.min_trade_value,
             cvar_confidence=args.cvar_confidence,
             min_history_days=args.min_history_days,
+            return_estimator=args.return_estimator,
+            shrink_covariance=not args.no_covariance_shrinkage,
+            prior_sharpe=args.prior_sharpe,
+            prior_years=args.prior_years,
         )
 
         # Build optimizer parameters

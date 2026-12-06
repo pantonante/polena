@@ -92,6 +92,10 @@ class RebalancingEngine:
         min_trade_value: float = 100.0,
         cvar_confidence: float = 0.95,
         min_history_days: int = 252,
+        return_estimator: str = "shrunk",
+        shrink_covariance: bool = True,
+        prior_sharpe: float = 0.3,
+        prior_years: float = 10.0,
     ) -> None:
         """Initialize RebalancingEngine.
 
@@ -105,12 +109,22 @@ class RebalancingEngine:
             cvar_confidence: Confidence level for CVaR.
             min_history_days: Minimum days of history a ticker needs to be
                 included in the optimization.
+            return_estimator: 'shrunk' or 'historical' expected returns.
+            shrink_covariance: Whether to shrink the covariance estimate.
+            prior_sharpe: Annual Sharpe ratio assumed by the return prior.
+            prior_years: Years of data the return prior is worth.
         """
         self.lookback_years = lookback_years
         self.risk_free_rate = risk_free_rate
         self.rebalance_threshold = rebalance_threshold
         self.cvar_confidence = cvar_confidence
         self.min_history_days = min_history_days
+        self.estimator_params = {
+            "return_estimator": return_estimator,
+            "shrink_covariance": shrink_covariance,
+            "prior_sharpe": prior_sharpe,
+            "prior_years": prior_years,
+        }
 
         self.data_fetcher = DataFetcher(
             lookback_years=lookback_years,
@@ -149,17 +163,20 @@ class RebalancingEngine:
                 risk_free_rate=self.risk_free_rate,
                 risk_aversion=kwargs.get("risk_aversion", 1.0),
                 mode=kwargs.get("mode", "max_sharpe"),
+                **self.estimator_params,
             )
         elif method == "risk_parity":
             return RiskParityOptimizer(
                 risk_free_rate=self.risk_free_rate,
                 target_volatility=kwargs.get("target_volatility"),
+                **self.estimator_params,
             )
         elif method == "min_cvar":
             return MinCVaROptimizer(
                 risk_free_rate=self.risk_free_rate,
                 confidence_level=kwargs.get("confidence_level", self.cvar_confidence),
                 min_expected_return=kwargs.get("min_expected_return", 0.0),
+                **self.estimator_params,
             )
         else:
             raise ValueError(f"Unknown optimization method: {method}")

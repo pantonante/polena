@@ -6,7 +6,13 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from robo_advisor.analytics.estimators import (
+    shrunk_covariance,
+    shrunk_expected_returns,
+)
 from robo_advisor.models.constraints import AllocationConstraints
+
+RETURN_ESTIMATORS = ("shrunk", "historical")
 
 
 @dataclass
@@ -42,15 +48,35 @@ class BaseOptimizer(ABC):
         self,
         risk_free_rate: float = 0.05,
         trading_days_per_year: int = 252,
+        return_estimator: str = "shrunk",
+        shrink_covariance: bool = True,
+        prior_sharpe: float = 0.3,
+        prior_years: float = 10.0,
     ) -> None:
         """Initialize optimizer.
 
         Args:
             risk_free_rate: Annual risk-free rate.
             trading_days_per_year: Trading days for annualization.
+            return_estimator: 'shrunk' blends historical means with a prior in
+                which every asset has the same Sharpe ratio; 'historical' uses
+                the raw historical means.
+            shrink_covariance: Whether to shrink the correlation matrix
+                (Ledoit-Wolf) instead of using the raw sample covariance.
+            prior_sharpe: Annual Sharpe ratio assumed by the return prior.
+            prior_years: Years of data the return prior is worth.
         """
+        if return_estimator not in RETURN_ESTIMATORS:
+            raise ValueError(
+                f"Unknown return estimator: {return_estimator}. "
+                f"Choose from {RETURN_ESTIMATORS}."
+            )
         self.risk_free_rate = risk_free_rate
         self.trading_days_per_year = trading_days_per_year
+        self.return_estimator = return_estimator
+        self.shrink_covariance = shrink_covariance
+        self.prior_sharpe = prior_sharpe
+        self.prior_years = prior_years
 
     @abstractmethod
     def optimize(
@@ -71,8 +97,15 @@ class BaseOptimizer(ABC):
         """
         pass
 
-    def _annualize_returns(self, returns: pd.DataFrame) -> pd.Series:
-        """Annualize mean returns.
+    def _daily_covariance(self, returns: pd.DataFrame) -> pd.DataFrame:
+        """Estimate the daily covariance matrix."""
+        if self.shrink_covariance:
+            covariance, _ = shrunk_covariance(returns)
+            return covariance
+        return returns.cov()
+
+    def _expected_returns(self, returns: pd.DataFrame) -> pd.Series:
+        """Estimate annualized expected returns.
 
         Args:
             returns: DataFrame of daily returns.
@@ -80,10 +113,21 @@ class BaseOptimizer(ABC):
         Returns:
             Series of annualized expected returns.
         """
-        return returns.mean() * self.trading_days_per_year
+        if self.return_estimator == "historical":
+            daily = returns.mean()
+        else:
+            daily, _ = shrunk_expected_returns(
+                returns,
+                self._daily_covariance(returns),
+                risk_free_rate=self.risk_free_rate / self.trading_days_per_year,
+                prior_sharpe=self.prior_sharpe,
+                prior_years=self.prior_years,
+                periods_per_year=self.trading_days_per_year,
+            )
+        return daily * self.trading_days_per_year
 
-    def _annualize_covariance(self, returns: pd.DataFrame) -> pd.DataFrame:
-        """Annualize covariance matrix.
+    def _covariance(self, returns: pd.DataFrame) -> pd.DataFrame:
+        """Estimate the annualized covariance matrix.
 
         Args:
             returns: DataFrame of daily returns.
@@ -91,7 +135,7 @@ class BaseOptimizer(ABC):
         Returns:
             Annualized covariance matrix.
         """
-        return returns.cov() * self.trading_days_per_year
+        return self._daily_covariance(returns) * self.trading_days_per_year
 
     def _calculate_portfolio_stats(
         self,
