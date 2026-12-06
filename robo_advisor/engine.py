@@ -454,6 +454,22 @@ class RebalancingEngine:
             )
             print(f"Warning: excluding {ticker} ({excluded_tickers[ticker]})")
         optimizable_tickers = [t for t in optimizable_tickers if t not in redundant]
+
+        # A duplicate that was dropped must not keep limiting the history of
+        # the tickers that remain.
+        if redundant:
+            window = select_estimation_window(
+                raw_returns[
+                    [
+                        t
+                        for t in dict.fromkeys(optimizable_tickers + [benchmark_ticker])
+                        if t in raw_returns.columns
+                    ]
+                ],
+                min_history_days=self.min_history_days,
+                always_keep=[benchmark_ticker],
+            )
+            returns = window.returns
         print(
             f"Using {window.n_days} trading days "
             f"({window.start:%Y-%m-%d} to {window.end:%Y-%m-%d}) "

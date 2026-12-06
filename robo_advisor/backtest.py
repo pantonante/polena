@@ -151,7 +151,9 @@ class WalkForwardBacktest:
                 message=(
                     f"Not enough history to backtest: {n_days} days available, "
                     f"{self.train_days} needed to train plus "
-                    f"{self.rebalance_days} to test."
+                    f"{self.rebalance_days} to test. Raise --lookback-years, "
+                    "or raise --min-history-days so that the youngest ETFs "
+                    "stop limiting the history."
                 ),
                 train_days=self.train_days,
                 rebalance_days=self.rebalance_days,

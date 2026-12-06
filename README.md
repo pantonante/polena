@@ -272,10 +272,11 @@ The following asset classes are supported:
 ```
 robo_advisor/
 ├── models/           # Data models (Portfolio, ETFUniverse, Constraints)
-├── data/             # Data fetching (yfinance integration)
-├── analytics/        # Risk metrics and return calculations
-├── optimization/     # Portfolio optimizers
-├── costs/            # Transaction cost modeling
+├── data/             # Data fetching (yfinance) and estimation window selection
+├── analytics/        # Risk metrics, returns, shrinkage estimators, duplicate detection
+├── optimization/     # Portfolio optimizers (convex programs solved with cvxpy)
+├── costs/            # Transaction cost modeling and whole-share trade sizing
+├── backtest.py       # Walk-forward out-of-sample backtest
 ├── engine.py         # Orchestration engine
 └── report.py         # Report generation
 ```
