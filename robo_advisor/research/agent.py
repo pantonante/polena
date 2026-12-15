@@ -98,9 +98,21 @@ IDEAS_SCHEMA: dict[str, Any] = {
 
 ETFS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["summary", "ideas"],
+    "required": ["summary", "ideas", "holdings"],
     "properties": {
         "summary": {"type": "string"},
+        "holdings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["ticker", "idea", "note"],
+                "properties": {
+                    "ticker": {"type": "string"},
+                    "idea": {"type": "string"},
+                    "note": {"type": "string", "maxLength": 400},
+                },
+            },
+        },
         "ideas": {
             "type": "array",
             "items": {

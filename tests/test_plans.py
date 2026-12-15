@@ -97,6 +97,11 @@ def test_a_plan_goes_from_research_to_recorded_orders(app):
     assert plan["step"] == "etfs" and plan["runs"]["etfs"]["status"] == "done", plan["runs"]["etfs"]
     etf_context = json.loads((Path(plan["runs"]["etfs"]["folder"]) / "context.json").read_text())
     assert etf_context["feedback"] == "Keep it cheap." and len(etf_context["ideas"]) == 3
+    # Holdings go with their weight, never an amount.
+    [held] = etf_context["portfolio"]["held"]
+    assert held["ticker"] == "EQ1" and 0 < held["weight"] < 0.2 and 0.8 < etf_context["portfolio"]["cash"] < 1
+    assert "20000" not in json.dumps(etf_context)
+    assert plan["etf_holdings"] == [{"ticker": "EQ1", "idea": ids["Global stocks"], "note": "Kept as the core."}]
     assert "made-up" not in plan["etfs"]
     stocks = plan["etfs"][ids["Global stocks"]]
     # Every proposal is a candidate the optimizer may use.
@@ -392,6 +397,29 @@ def test_near_duplicate_etfs_count_once():
     kept, merged = usable(chosen, 0.95)
     assert kept == ["VT", "VWO"] and merged[0][:2] == ("VT", "VTI")
     assert usable(chosen, 0.999)[0] == ["VT", "VTI", "VWO"]
+
+
+def test_proposals_that_copy_a_holding_are_found():
+    import numpy as np
+    import pandas as pd
+
+    from robo_advisor.web.plans import held_twins
+
+    rng = np.random.default_rng(2)
+    gold = rng.normal(0, 0.01, 400)
+    returns = pd.DataFrame({
+        "GLD": gold, "GLDM": gold + rng.normal(0, 0.0005, 400), "VTI": rng.normal(0, 0.01, 400),
+    })
+    prices = 100 * (1 + returns).cumprod()
+    plan = {"etfs": {"g": [{"ticker": "GLDM"}], "c": [{"ticker": "VTI"}]}}
+    found = held_twins(plan, prices, ["GLD", "VTI"])
+    # GLDM copies GLD, held outside the proposals; VTI is proposed, so it is no outside copy.
+    assert list(found) == ["GLDM"] and found["GLDM"][0]["ticker"] == "GLD" and found["GLDM"][0]["correlation"] > 0.99
+    # Held too, GLDM is still flagged: GLD is the same gold outside the plan.
+    assert list(held_twins(plan, prices, ["GLD", "GLDM"])) == ["GLDM"]
+    # Once GLD is proposed as well, the idea's own twin check covers it.
+    plan["etfs"]["g"].append({"ticker": "GLD"})
+    assert held_twins(plan, prices, ["GLD", "GLDM"]) == {}
 
 
 def test_command_limits_claude_to_research_tools():

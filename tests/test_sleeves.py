@@ -167,3 +167,38 @@ def test_duplicates_inside_one_sleeve_are_still_dropped():
     dropped = {"EQ3", "EQ6"} & set(result.excluded_tickers)
     assert len(dropped) == 1
     assert "correlated with" in result.excluded_tickers[dropped.pop()]
+
+
+@pytest.mark.parametrize("method", ["mean_variance", "risk_parity", "min_cvar"])
+def test_a_holding_that_copies_a_sleeve_etf_counts_toward_the_sleeve(monkeypatch, capsys, method):
+    from robo_advisor.models.etf_universe import ETF
+
+    def fetch_info(self):
+        if self.ticker == "GLD2":
+            self.asset_class = "commodity"
+        self._info_fetched = True
+
+    monkeypatch.setattr(ETF, "fetch_info", fetch_info)
+    rng = np.random.default_rng(3)
+    returns = make_returns()
+    returns["GLD2"] = returns["GOLD"] + rng.normal(0, 0.0005, len(returns))  # the same gold, another fund
+    # GLD2 is 7.6% of the portfolio and outside the universe; the Gold idea allows 5% of gold.
+    portfolio = Portfolio(holdings=[Holding("GLD2", 4, 150.0)], cash=9240.0)
+    constraints = AllocationConstraints(
+        asset_class_targets={"equity": 0.75, "bond": 0.25},
+        asset_class_tolerance=0.1,
+        max_position_weight=0.6,
+        sleeves=[Sleeve("Gold", {"GOLD"}, max_weight=0.05)],
+    )
+
+    result = make_engine(returns, {**PRICES, "GLD2": 190.0}).run(
+        portfolio, make_universe(), constraints, optimizer_method=method
+    )
+
+    assert result.optimization_result.success, result.optimization_result.message
+    gold = result.target_weights.get("GOLD", 0.0) + result.target_weights.get("GLD2", 0.0)
+    assert gold <= 0.05 + 1e-4 < result.current_weights["GLD2"]
+    assert any(t.ticker == "GLD2" and t.is_sell for t in result.trades)
+    [sleeve] = result.sleeves
+    assert sleeve["tickers"] == ["GLD2", "GOLD"]
+    assert "counting GLD2 in Gold" in capsys.readouterr().out

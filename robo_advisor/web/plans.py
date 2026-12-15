@@ -181,6 +181,7 @@ def new_plan(plan_id: str, settings: dict[str, Any]) -> dict[str, Any]:
         "feedback": "",
         "etf_summary": "",
         "etfs": {},
+        "etf_holdings": [],
         "etf_inputs": None,
         "parameters": {k: v for k, v in settings.items() if k != "sleeves"},
         "allocation": None,
@@ -329,6 +330,36 @@ def parse_etfs(output: dict[str, Any], plan: dict[str, Any]) -> tuple[dict[str, 
     return proposals, notes
 
 
+def parse_holdings(output: dict[str, Any], plan: dict[str, Any], held: list[str]) -> list[dict[str, str]]:
+    """Claude's word on each holding: the idea it was proposed in ("" for none) and why."""
+    ids = {i["id"] for i in selected(plan)}
+    placed: dict[str, dict[str, str]] = {}
+    for raw in output.get("holdings") or []:
+        if not isinstance(raw, dict):
+            continue
+        tickers = _tickers([raw.get("ticker")])
+        if not tickers or tickers[0] not in held or tickers[0] in placed:
+            continue
+        idea = str(raw.get("idea") or "")
+        placed[tickers[0]] = {"ticker": tickers[0], "idea": idea if idea in ids else "", "note": _text(raw.get("note"), 400)}
+    return [placed[t] for t in held if t in placed]
+
+
+def holdings_brief(portfolio: Any, market: MarketData) -> dict[str, Any]:
+    """The tickers held with their weights, for Claude: fractions only, never amounts."""
+    tickers = [h.ticker for h in portfolio.holdings]
+    try:
+        prices = market.prices(tickers, 1) if tickers else pd.DataFrame()
+        values = {h.ticker: h.shares * float(prices[h.ticker].dropna().iloc[-1]) for h in portfolio.holdings}
+        total = sum(values.values()) + portfolio.cash
+        if total <= 0:
+            raise ValueError("empty portfolio")
+    except Exception:  # weights help Claude, they are not required
+        return {"held": [{"ticker": t, "weight": None} for t in tickers], "cash": None}
+    held = sorted(values.items(), key=lambda item: -item[1])
+    return {"held": [{"ticker": t, "weight": round(v / total, 4)} for t, v in held], "cash": round(portfolio.cash / total, 4)}
+
+
 # ---------- From choices to sleeves ----------
 
 TWIN_FLOOR = 0.9  # pairs this correlated are kept, so a later cut-off can use them
@@ -353,6 +384,30 @@ def twin_pairs(plan: dict[str, Any], prices: pd.DataFrame) -> dict[tuple[str, st
                 if math.isfinite(value) and value >= TWIN_FLOOR:
                     found.setdefault((idea_id, a), []).append({"ticker": b, "correlation": round(value, 3)})
                     found.setdefault((idea_id, b), []).append({"ticker": a, "correlation": round(value, 3)})
+    for twins in found.values():
+        twins.sort(key=lambda t: -t["correlation"])
+    return found
+
+
+def held_twins(plan: dict[str, Any], prices: pd.DataFrame, held: list[str]) -> dict[str, list[dict]]:
+    """For each proposed ETF, the holdings outside the proposals that move almost alike.
+
+    Returns {ticker: [{"ticker", "correlation"}]}, highest correlation first.
+    """
+    returns = prices.pct_change(fill_method=None).tail(756)
+    proposed = dict.fromkeys(e["ticker"] for etfs in plan["etfs"].values() for e in etfs)
+    outside = [t for t in held if t not in proposed and t in returns.columns]
+    found: dict[str, list[dict]] = {}
+    for ticker in proposed:
+        if ticker not in returns.columns:
+            continue
+        for owned in outside:
+            pair = returns[[ticker, owned]].dropna()
+            if len(pair) < 60:
+                continue
+            value = float(pair[ticker].corr(pair[owned]))
+            if math.isfinite(value) and value >= TWIN_FLOOR:
+                found.setdefault(ticker, []).append({"ticker": owned, "correlation": round(value, 3)})
     for twins in found.values():
         twins.sort(key=lambda t: -t["correlation"])
     return found
@@ -562,8 +617,8 @@ def research_context(
     return context
 
 
-def etf_context(plan: dict[str, Any], held: list[str]) -> dict[str, Any]:
-    """What the ETF skill is told."""
+def etf_context(plan: dict[str, Any], holdings: dict[str, Any]) -> dict[str, Any]:
+    """What the ETF skill is told; ``holdings`` comes from ``holdings_brief``."""
     parameters = plan["parameters"]
     return {
         "as_of": datetime.now().date().isoformat(),
@@ -574,7 +629,8 @@ def etf_context(plan: dict[str, Any], held: list[str]) -> dict[str, Any]:
         "feedback": plan["feedback"],
         "portfolio": {
             "target_allocation": parameters["allocation"],
-            "held": held,
+            "held": holdings["held"],
+            "cash": holdings["cash"],
             "max_position_weight": parameters["max_position_weight"],
         },
         "previous": {
@@ -762,6 +818,7 @@ def add_plan_routes(
             "etfs_stale": bool(plan["runs"]["etfs"]) and plan["etf_inputs"] != etf_inputs(plan),
             "signals": cache.load()["signals"],
             "review": plan.get("review"),
+            "etf_holdings": plan.get("etf_holdings", []),
             "review_stale": bool(plan.get("review")) and plan["review"]["allocation"] != allocation_key(plan["allocation"]),
         }
 
@@ -843,9 +900,11 @@ def add_plan_routes(
                 else:
                     info[ticker] = data["etf_info"][ticker] = {**market.info(ticker), "fetched_at": now_stamp(now)}
             job["stage"] = "Fetching five years of prices"
-            prices = market.prices(list(dict.fromkeys(tickers + core + ["SPY"])), 5)
+            held = held_tickers()
+            prices = market.prices(list(dict.fromkeys(tickers + core + ["SPY"] + held)), 5)
             rows = score_candidates(tickers, prices, info, core, plan["parameters"]["min_history_days"])
             pairs = twin_pairs(plan, prices)
+            owned = held_twins(plan, prices, held)
         except Exception as error:  # facts are a help, not a requirement
             return f"Fund facts could not be fetched: {error}"
         by_ticker = {r["ticker"]: r for r in rows}
@@ -867,6 +926,7 @@ def add_plan_routes(
                 for etf in etfs:
                     if etf.get("facts") is not None:
                         etf["facts"]["twins"] = pairs.get((idea_id, etf["ticker"]), [])
+                        etf["facts"]["held_twins"] = owned.get(etf["ticker"], [])
             plans.save(plan)
         return None
 
@@ -887,9 +947,11 @@ def add_plan_routes(
                     revise = bool(plan["ideas"]) and options.get("revise", False)
                     context = research_context(plan, signals, held_tickers(), options, revise)
             elif kind == "etfs":
+                job["stage"] = "Reading your holdings"
+                holdings = holdings_brief(store.load_portfolio(), market)
                 with lock:
                     plan = plans.load(plan_id)
-                    context = etf_context(plan, held_tickers())
+                    context = etf_context(plan, holdings)
             else:
                 with lock:
                     plan = plans.load(plan_id)
@@ -913,6 +975,7 @@ def add_plan_routes(
                     plan["review"] = parse_review(output, context["allocation_id"])
                 else:
                     plan["etfs"], notes = parse_etfs(output, plan)
+                    plan["etf_holdings"] = parse_holdings(output, plan, held_tickers())
                     for idea in plan["ideas"]:
                         idea["etf_note"] = notes.get(idea["id"], "")
                     plan["etf_summary"] = _text(output.get("summary"), 3000)

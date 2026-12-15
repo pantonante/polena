@@ -1136,7 +1136,9 @@ function stepIdeas() {
 
 /* ----- Step 3: ETFs ----- */
 
-function etfFacts(f, kind) {
+const heldTickers = () => new Set(S.portfolio.holdings.map((h) => h.ticker));
+
+function etfFacts(f, kind, held = false) {
   if (!f) return `<p class="facts muted">Fund facts not available.</p>`;
   if (!f.history_days) return `<p class="facts"><span class="flag">No price data. Check the ticker.</span></p>`;
   const parts = [
@@ -1155,21 +1157,61 @@ function etfFacts(f, kind) {
       `Moves almost exactly like ${twins.map((t) => `${t.ticker} (${t.correlation.toFixed(2)})`).join(" and ")}: the optimizer keeps only one of them`
     );
   }
+  const owned = (f.held_twins || []).filter((t) => t.correlation > cutOff);
+  if (owned.length) {
+    const names = owned.map((t) => `${t.ticker} (${t.correlation.toFixed(2)})`).join(" and ");
+    flags.push(
+      held
+        ? `Moves almost exactly like ${names}, which you also hold outside this plan: the optimizer counts both toward this idea's limits`
+        : `Moves almost exactly like ${names}, which you hold: keeping that instead saves the trades`
+    );
+  }
   return `<p class="facts">${esc(parts.join(" · "))}${f.score == null ? "" : ` · <strong>score ${Math.round(f.score)}</strong>`}</p>
     ${flags.length ? `<p class="facts"><span class="flag">${esc(flags.join(". "))}.</span></p>` : ""}`;
 }
 
 function etfOption(idea, etf) {
   const id = `etf-${idea.id}-${etf.ticker}`;
+  const held = heldTickers().has(etf.ticker);
   return `<li class="etf ${etf.chosen ? "is-chosen" : ""}">
     <input type="checkbox" id="${esc(id)}" data-action-change="etf-choose" data-idea="${esc(idea.id)}" data-ticker="${esc(etf.ticker)}" ${etf.chosen ? "checked" : ""}>
     <div>
       <label for="${esc(id)}"><strong>${esc(etf.ticker)}</strong> ${esc(etf.name)}</label>
-      ${etf.role === "primary" ? '<span class="tag-note">most direct</span>' : ""}${etf.asset_class ? `<span class="tag-note">${esc(className(etf.asset_class))}</span>` : ""}
+      ${held ? '<span class="tag-held">you hold this</span>' : ""}${etf.role === "primary" ? '<span class="tag-note">most direct</span>' : ""}${etf.asset_class ? `<span class="tag-note">${esc(className(etf.asset_class))}</span>` : ""}
       ${etf.why ? `<p class="why">${esc(etf.why)}</p>` : ""}
-      ${etfFacts(etf.facts, idea.kind)}
+      ${etfFacts(etf.facts, idea.kind, held)}
     </div>
   </li>`;
+}
+
+function holdingsBlock() {
+  const plan = P();
+  const held = [...heldTickers()];
+  if (!held.length) return "";
+  const said = Object.fromEntries((plan.etf_holdings || []).map((h) => [h.ticker, h]));
+  const ideasWith = (ticker) =>
+    chosenIdeas().filter((i) => (plan.etfs[i.id] || []).some((e) => e.ticker === ticker && e.chosen));
+  const rows = held
+    .map((ticker) => {
+      const ideas = ideasWith(ticker);
+      const where = ideas.length
+        ? `in ${ideas.map((i) => esc(i.title)).join(", ")}`
+        : `<span class="flag">in no idea</span>`;
+      const note = said[ticker] && said[ticker].note ? `<p class="why">${esc(said[ticker].note)}</p>` : "";
+      return `<li><strong>${esc(ticker)}</strong> ${where}${note}</li>`;
+    })
+    .join("");
+  const outside = held.filter((t) => !ideasWith(t).length).length;
+  const fate = plan.parameters.sell_outside_universe
+    ? "The parameters sell them."
+    : "The optimizer may keep or reduce them, never add to them, outside any idea's limits. To sell them, turn on \"Sell holdings that are not in this plan\" in the parameters, or exclude some by ticker.";
+  return `<section class="idea-block holdings-block">
+    <h2>What you hold</h2>
+    <p class="section-note">A holding ticked under an idea is kept unless the optimizer finds a trade worth its cost.${
+      outside ? ` ${plural(outside, "holding")} ${outside === 1 ? "is" : "are"} in no idea. ${fate}` : " Every holding is in an idea."
+    }</p>
+    <ul class="held-list">${rows}</ul>
+  </section>`;
 }
 
 function boundsForm(idea) {
@@ -1214,6 +1256,7 @@ function stepEtfs() {
     ${run.note ? `<div class="notice">${esc(run.note)}</div>` : ""}
     ${plan.etf_summary ? `<p class="agent-summary">${esc(plan.etf_summary)}</p>` : ""}
     ${blocks}
+    ${holdingsBlock()}
     ${problems.length ? `<div class="notice"><strong>Before optimizing.</strong><ul>${problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
     <div class="actions step-next">${nextButton("parameters", "Next: parameters", "step", plan.build.tickers.length ? "" : "disabled")}
       ${!plan.etfs_stale ? `<button class="button button--quiet" data-action="etfs-refresh" ${agentBusy() ? "disabled" : ""}>Ask Claude again</button>` : ""}</div>`;
@@ -1258,7 +1301,7 @@ function stepParameters() {
           percentField("min_position_weight", "Smallest position", s.min_position_weight, "Anything held is at least this.") +
           numberField("min_positions", "Fewest positions", s.min_positions, "", 'min="1" step="1"') +
           numberField("max_positions", "Most positions", s.max_positions, "Blank for no limit.", 'min="1" step="1"') +
-          checkField("sell_outside_universe", "Sell holdings that are not in this plan", s.sell_outside_universe, "Otherwise they stay candidates and are sold only if it is worth the cost.") +
+          checkField("sell_outside_universe", "Sell holdings that are not in this plan", s.sell_outside_universe, "Otherwise the optimizer may keep or reduce them, never add to them, and sells them only when that is worth the cost.") +
           tickersField("excluded_tickers", "Never hold", s.excluded_tickers, "Tickers to leave out, separated by commas.")
       ))}
 

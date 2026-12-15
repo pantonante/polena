@@ -91,9 +91,14 @@ you can close the page and resume the plan later from **Plans**.
    for Claude on any idea or on the whole list. *Revise the ideas with my
    notes* sends them back to Claude, which keeps your decisions on the ideas
    that stay. *Next* asks Claude for ETFs.
-3. **ETFs.** While Claude works, the page shows its live log. For each
-   selected idea it proposes up to five US-listed ETFs with different
-   exposures, each with its reason. Every proposed ETF starts ticked: it is a
+3. **ETFs.** While Claude works, the page shows its live log. Claude starts
+   from what you hold (tickers and weights, no amounts): a held fund that
+   fits an idea is proposed in it instead of a near-copy, since keeping it
+   needs no trade, unless switching clearly pays. For each selected idea it
+   proposes up to five US-listed ETFs with different exposures, each with
+   its reason. *What you hold* lists each holding with the idea it is in, or
+   flags it as in no idea, with Claude's reason; a proposed ETF that moves
+   almost exactly like one you hold is flagged too. Every proposed ETF starts ticked: it is a
    candidate, and the optimizer decides how much of each to hold, including
    none. Untick the ones you do not want held. Polena adds fund facts (fee,
    size, daily trading, history) and a score, and flags two ETFs of an idea
@@ -178,7 +183,10 @@ A **sleeve** is a group of ETFs with a minimum and a maximum on their combined
 weight. Sleeves sit across asset classes, may overlap, and are enforced by
 every optimizer alongside the asset class targets. Two correlated ETFs in
 different sleeves are both kept. Within one sleeve, a near-duplicate is still
-dropped.
+dropped. A holding outside the universe that moves almost exactly like an ETF
+of a sleeve (above the duplicate cut-off, for example GLD next to GLDM) is the
+same position in another fund: it counts toward that sleeve's limits, and the
+run's warnings say so.
 
 ## Usage
 
@@ -247,7 +255,7 @@ dropped.
 | `--min-trade-value` | 100.0 | Minimum trade size ($) |
 | `--tax-rate` | 0.0 | Tax rate on realized capital gains, applied to each holding's gain over its cost basis. Use 0 for a tax-advantaged account |
 | `--cost-horizon-years` | 1.0 | Years over which one-off trading costs and taxes are spread when weighed against annual expected return. Longer horizons make trading cheaper relative to its benefit |
-| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they remain candidates and are sold only if it is worth the cost |
+| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they are kept or reduced, never added to, and sold only if it is worth the cost |
 
 Mean-Variance and Minimum CVaR start from the current portfolio: the spread on every trade and the tax on selling a holding at a gain are subtracted from the objective, so a trade happens only when its benefit exceeds its cost. Risk Parity has no return objective to weigh costs against and ignores them. A holding with too little history to optimize is left untouched.
 

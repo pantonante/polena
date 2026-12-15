@@ -2148,3 +2148,29 @@ legend + * {
   margin-left: var(--gap-1);
   white-space: nowrap;
 }
+
+/* Holdings in the ETF step */
+
+.tag-held {
+  margin-right: var(--gap-2);
+  font-size: var(--text-s);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.held-list {
+  max-width: 72ch;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.held-list li {
+  padding: var(--gap-2) 0;
+  border-bottom: 1px solid var(--rule-soft);
+}
+
+.held-list .why {
+  margin-top: var(--gap-1);
+  color: var(--ink-soft);
+}

@@ -94,8 +94,14 @@ else:
         "Small value": [("EQ5", "primary")],
     }
     classes = {"EQ": "equity", "BD": "bond", "GO": "commodity"}
+    stocks = next((i["id"] for i in context["ideas"] if i["title"] == "Global stocks"), "")
     output = {
         "summary": "Cheap and broad.",
+        "holdings": [
+            {"ticker": h["ticker"], "idea": stocks if h["ticker"] == "EQ1" else "",
+             "note": "Kept as the core." if h["ticker"] == "EQ1" else "Fits no idea."}
+            for h in context["portfolio"]["held"]
+        ] + [{"ticker": "NOTHELD", "idea": stocks, "note": "x"}],
         "ideas": [
             {"id": idea["id"], "note": f"Feedback seen: {idea['feedback']}" if idea["feedback"] else "",
              "etfs": [{"ticker": t, "name": f"{t} fund", "asset_class": classes[t[:2]],

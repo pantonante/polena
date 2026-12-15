@@ -109,6 +109,35 @@ def test_holding_outside_universe_is_kept_unless_told_to_sell(monkeypatch):
     assert any(t.ticker == "GOLD" and t.is_sell for t in sold.trades)
 
 
+@pytest.mark.parametrize("method", ["mean_variance", "risk_parity", "min_cvar"])
+def test_holding_outside_universe_is_kept_or_reduced_never_added_to(monkeypatch, method):
+    monkeypatch.setattr(ETF, "fetch_info", _fake_fetch_info)
+    portfolio = Portfolio(holdings=[Holding("GOLD", 2, 150.0)], cash=9500.0)
+
+    # In the universe, every optimizer wants more gold than the 3.8% held.
+    chosen = make_engine(spread_bps=50).run(portfolio, make_universe(), CONSTRAINTS, optimizer_method=method)
+    assert chosen.target_weights["GOLD"] > chosen.current_weights["GOLD"] + 0.01
+
+    outside = make_universe({t: c for t, c in ASSET_CLASSES.items() if t != "GOLD"})
+    result = make_engine(spread_bps=50).run(portfolio, outside, CONSTRAINTS, optimizer_method=method)
+    assert result.optimization_result.success
+    assert result.target_weights.get("GOLD", 0.0) <= result.current_weights["GOLD"] + 1e-6
+    assert not any(t.ticker == "GOLD" and not t.is_sell for t in result.trades)
+
+
+def test_a_class_only_a_capped_holding_could_fill_is_explained(monkeypatch):
+    monkeypatch.setattr(ETF, "fetch_info", _fake_fetch_info)
+    portfolio = Portfolio(holdings=[Holding("GOLD", 2, 150.0)], cash=9500.0)
+    outside = make_universe({t: c for t, c in ASSET_CLASSES.items() if t != "GOLD"})
+    constraints = AllocationConstraints.from_allocation_string("equity:0.7,bond:0.2,commodity:0.1")
+
+    result = make_engine().run(portfolio, outside, constraints)
+
+    message = result.optimization_result.message
+    assert not result.optimization_result.success and not result.trades
+    assert "(GOLD at 3.8%)" in message and "not added to" in message
+
+
 def test_holding_with_too_little_history_is_left_untouched():
     returns = make_returns()
     returns.loc[returns.index[:-60], "EQ5"] = np.nan
