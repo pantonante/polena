@@ -1,30 +1,33 @@
 """Plans: the steps from research to orders, saved so any of them can resume.
 
-A plan walks through six steps, each ended by the owner:
+A plan walks through five steps, each ended by the owner:
 
 - research: Claude researches the trends and proposes core and tilt ideas.
 - ideas: the owner selects ideas and writes feedback on them.
-- etfs: Claude proposes ETFs for each selected idea, each with its reason,
-  Polena adds fund facts, and the owner ticks ETFs and bounds each idea.
-- parameters: the owner sets the allocation and the optimizer settings.
-- allocation: the engine optimizes inside those limits.
+- limits: the owner sets the limits Claude must keep: the target
+  allocation, each idea's lowest and highest weight, the largest position,
+  costs, tax and the rebalancing triggers.
+- allocation: Claude builds the allocation inside those limits. It picks
+  ETFs for each idea and the objective, runs the optimizer trial after
+  trial through Polena's tools, raises concerns as it finds them and asks
+  for limit changes it cannot make (see ``robo_advisor.web.build``). Polena
+  runs the setup it settles on once more, with the backtest. The owner
+  accepts or rejects each request, may veto an ETF, and builds again.
 - orders: the buy and sell list, ticked off at the broker and recorded.
 
-Once there is an allocation, the owner can ask Claude to assess it against
-everything behind it; the assessment is kept with the allocation it read.
-
 Each plan has its own folder, ``plans/<id>/``: ``plan.json`` holds every
-choice and result, and ``research/`` and ``etfs/`` hold what Claude read,
-wrote and streamed, and ``review/`` the assessment of the allocation. Market data and the skill list are shared between plans
+choice and result, ``research/`` what Claude read, wrote and streamed for
+the ideas, and ``build/`` the same for the allocation with every trial in
+``build/trials/``. Market data and the skill list are shared between plans
 in ``cache.json`` and reused for ``CACHE_DAYS``.
 
-Changing an earlier step moves the plan back to it. Later results stay on
-disk and are reused when their inputs have not changed.
+Changing the ideas moves the plan back to them. Changing a limit leaves the
+plan where it is and marks its allocation as built under other limits.
 """
 
 import json
-import math
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -35,22 +38,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import JSONResponse, Response
 
-from robo_advisor.research import REGIME_TICKERS, THEMES, MarketData, detect_regime, scan_themes, score_candidates
+from robo_advisor.research import REGIME_TICKERS, THEMES, MarketData, detect_regime, scan_themes
 from robo_advisor.research.agent import (
-    ASSET_CLASSES,
+    BUILD_SKILL,
     CONFIDENCE,
     DEFAULT_BUDGET_USD,
-    ETF_SKILL,
     KINDS,
     MAX_BUDGET_USD,
     MODELS,
-    REVIEW_SKILL,
-    REVIEW_STEPS,
-    SEVERITIES,
     SKILL,
-    VERDICTS,
     Progress,
     ResearchFailed,
     build_command,
@@ -59,10 +58,26 @@ from robo_advisor.research.agent import (
     run_claude,
 )
 from robo_advisor.research.themes import all_tickers
+from robo_advisor.web.build import (
+    DECISIONS,
+    LIMIT_KEYS,
+    BuildRun,
+    SetupError,
+    apply_request,
+    build_context,
+    check_setup,
+    handle_rpc,
+    limit_problems,
+    limits_key,
+    parse_build,
+    selected,
+)
 from robo_advisor.web.store import SettingsError, Store, clean_tickers, validate_settings, write_atomic
 
 CACHE_DAYS = 15
-STEPS = ("research", "ideas", "etfs", "parameters", "allocation", "orders")
+STEPS = ("research", "ideas", "limits", "allocation", "orders")
+# Steps of earlier versions, and where such a plan now stands.
+OLD_STEPS = {"etfs": "limits", "parameters": "limits"}
 STATUSES = ("proposed", "selected", "rejected")
 HORIZON = "the next twelve months"
 DEFAULT_TILT_MAX = 0.05
@@ -148,7 +163,7 @@ class PlanStore:
         path = self.folder(plan_id) / "plan.json"
         if not path.is_file():
             raise HTTPException(status_code=404, detail="There is no such plan.")
-        return json.loads(path.read_text())
+        return migrate(json.loads(path.read_text()))
 
     def save(self, plan: dict[str, Any]) -> None:
         plan["updated"] = now_stamp()
@@ -161,7 +176,7 @@ class PlanStore:
         plans = []
         for path in sorted(self.root.glob("*/plan.json"), reverse=True):
             try:
-                plans.append(json.loads(path.read_text()))
+                plans.append(migrate(json.loads(path.read_text())))
             except (OSError, json.JSONDecodeError):
                 continue
         return plans
@@ -175,18 +190,27 @@ def new_plan(plan_id: str, settings: dict[str, Any]) -> dict[str, Any]:
         "created": stamp,
         "updated": stamp,
         "step": "research",
-        "runs": {"research": None, "etfs": None, "review": None},
+        "runs": {"research": None, "build": None},
         "summary": "",
         "ideas": [],
         "feedback": "",
-        "etf_summary": "",
-        "etfs": {},
-        "etf_inputs": None,
         "parameters": {k: v for k, v in settings.items() if k != "sleeves"},
+        "vetoed": {},
+        "facts": {},
+        "build": None,
+        "build_previous": None,
         "allocation": None,
-        "review": None,
         "recorded": None,
     }
+
+
+def migrate(plan: dict[str, Any]) -> dict[str, Any]:
+    """A plan saved by an earlier version, in today's shape."""
+    plan["step"] = OLD_STEPS.get(plan["step"], plan["step"])
+    plan["runs"].setdefault("build", None)
+    for key, empty in (("vetoed", {}), ("facts", {}), ("build", None), ("build_previous", None)):
+        plan.setdefault(key, empty)
+    return plan
 
 
 def summarize(plan: dict[str, Any]) -> dict[str, Any]:
@@ -275,211 +299,38 @@ def parse_ideas(output: dict[str, Any], previous: list[dict[str, Any]]) -> list[
     return ideas
 
 
-def selected(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    return [i for i in plan["ideas"] if i["status"] == "selected"]
+def holdings_brief(portfolio: Any, market: MarketData) -> dict[str, Any]:
+    """The tickers held with their weights, for Claude: fractions only.
 
-
-def etf_inputs(plan: dict[str, Any]) -> str:
-    """What the ETF step depends on; when it is unchanged the ETFs are reused."""
-    return json.dumps(
-        {"ideas": [[i["id"], i["title"], i["feedback"]] for i in selected(plan)], "feedback": plan["feedback"]}
-    )
-
-
-def parse_etfs(output: dict[str, Any], plan: dict[str, Any]) -> tuple[dict[str, list[dict]], dict[str, str]]:
-    """ETFs per idea from Claude's answer, and Claude's note per idea.
-
-    Every proposed ETF starts ticked: it is a candidate the optimizer may
-    hold, and it decides how much of each. An ETF the owner ticked or
-    unticked in an earlier round keeps that choice; an earlier default does not.
+    ``value`` is the portfolio's value, for turning amounts into shares; it
+    is never passed to Claude, which gets ``size``, a band.
     """
-    ids = {i["id"] for i in selected(plan)}
-    earlier = {
-        (idea_id, e["ticker"]): e["chosen"]
-        for idea_id, etfs in plan["etfs"].items()
-        for e in etfs
-        if e.get("decided")
+    tickers = [h.ticker for h in portfolio.holdings]
+    try:
+        prices = market.prices(tickers, 1) if tickers else pd.DataFrame()
+        values = {h.ticker: h.shares * float(prices[h.ticker].dropna().iloc[-1]) for h in portfolio.holdings}
+        total = sum(values.values()) + portfolio.cash
+        if total <= 0:
+            raise ValueError("empty portfolio")
+    except Exception:  # weights help Claude, they are not required
+        return {"held": [{"ticker": t, "weight": None} for t in tickers], "cash": None, "size": "unknown", "value": None}
+    held = sorted(values.items(), key=lambda item: -item[1])
+    return {
+        "held": [{"ticker": t, "weight": round(v / total, 4)} for t, v in held],
+        "cash": round(portfolio.cash / total, 4),
+        "size": size_band(total),
+        "value": total,
     }
-    proposals: dict[str, list[dict]] = {}
-    notes: dict[str, str] = {}
-    for item in output.get("ideas") or []:
-        idea_id = str(item.get("id", ""))
-        if idea_id not in ids:
-            continue
-        etfs = []
-        for raw in item.get("etfs") or []:
-            tickers = _tickers([raw.get("ticker")])
-            if not tickers or tickers[0] in {e["ticker"] for e in etfs}:
-                continue
-            ticker = tickers[0]
-            role = raw.get("role") if raw.get("role") in ("primary", "alternative") else "alternative"
-            etfs.append({
-                "ticker": ticker,
-                "name": _text(raw.get("name"), 120),
-                "asset_class": raw.get("asset_class") if raw.get("asset_class") in ASSET_CLASSES else None,
-                "why": _text(raw.get("why"), 800),
-                "role": role,
-                "chosen": earlier.get((idea_id, ticker), True),
-                "decided": (idea_id, ticker) in earlier,
-                "facts": None,
-            })
-        proposals[idea_id] = etfs
-        if item.get("note"):
-            notes[idea_id] = _text(item["note"], 800)
-    return proposals, notes
 
 
-# ---------- From choices to sleeves ----------
-
-TWIN_FLOOR = 0.9  # pairs this correlated are kept, so a later cut-off can use them
-
-
-def twin_pairs(plan: dict[str, Any], prices: pd.DataFrame) -> dict[tuple[str, str], list[dict]]:
-    """For each ETF of an idea, the other ETFs of that idea that move almost alike.
-
-    Uses up to three years of daily returns. Returns {(idea id, ticker):
-    [{"ticker", "correlation"}]}, highest correlation first.
-    """
-    returns = prices.pct_change(fill_method=None).tail(756)
-    found: dict[tuple[str, str], list[dict]] = {}
-    for idea_id, etfs in plan["etfs"].items():
-        tickers = [e["ticker"] for e in etfs if e["ticker"] in returns.columns]
-        for i, a in enumerate(tickers):
-            for b in tickers[i + 1:]:
-                pair = returns[[a, b]].dropna()
-                if len(pair) < 60:
-                    continue
-                value = float(pair[a].corr(pair[b]))
-                if math.isfinite(value) and value >= TWIN_FLOOR:
-                    found.setdefault((idea_id, a), []).append({"ticker": b, "correlation": round(value, 3)})
-                    found.setdefault((idea_id, b), []).append({"ticker": a, "correlation": round(value, 3)})
-    for twins in found.values():
-        twins.sort(key=lambda t: -t["correlation"])
-    return found
-
-
-def usable(chosen: list[dict[str, Any]], cut_off: float) -> tuple[list[str], list[tuple[str, str, float]]]:
-    """The ticked ETFs left once near-duplicates count as one, and the pairs that collapsed.
-
-    The optimizer keeps one ETF of each near-duplicate pair; which one depends
-    on holdings and costs, so this only counts them.
-    """
-    kept: list[str] = []
-    merged: list[tuple[str, str, float]] = []
-    for etf in chosen:
-        twins = {t["ticker"]: t["correlation"] for t in (etf.get("facts") or {}).get("twins", [])}
-        twin = next((k for k in kept if twins.get(k, 0) > cut_off), None)
-        if twin:
-            merged.append((twin, etf["ticker"], twins[twin]))
-        else:
-            kept.append(etf["ticker"])
-    return kept, merged
-
-
-def _unique(name: str, taken: set[str]) -> str:
-    candidate, n = name, 2
-    while candidate in taken:
-        candidate = f"{name} ({n})"
-        n += 1
-    taken.add(candidate)
-    return candidate
-
-
-def build_sleeves(plan: dict[str, Any], parameters: dict[str, Any]) -> dict[str, Any]:
-    """The sleeves, ETF list and asset classes the plan's choices imply.
-
-    Returns:
-        Dictionary with ``sleeves`` (one per selected idea with ETFs ticked),
-        ``tickers``, ``classes`` (asset class per ETF, from Claude),
-        ``problems`` that block the optimization and ``warnings`` that do not.
-    """
-    cap = parameters["max_position_weight"]
-    cut_off = parameters["max_correlation"]
-    sleeves, problems, warnings = [], [], []
-    taken: set[str] = set()
-    classes: dict[str, str] = {}
-    effective: dict[str, list[str]] = {}
-    for idea in selected(plan):
-        chosen = [e for e in plan["etfs"].get(idea["id"], []) if e["chosen"]]
-        if not chosen:
-            warnings.append(f"{idea['title']} has no ETF ticked, so it is left out.")
-            continue
-        for etf in chosen:
-            if etf["asset_class"]:
-                classes.setdefault(etf["ticker"], etf["asset_class"])
-            facts = etf.get("facts") or {}
-            days = facts.get("history_days")
-            if days is not None and 0 < days < parameters["min_history_days"]:
-                warnings.append(
-                    f"{etf['ticker']} has {days} days of history, fewer than the "
-                    f"{parameters['min_history_days']} the optimizer needs, so it will be left out."
-                )
-        name = _unique(idea["title"], taken)
-        sleeve = {"name": name, "tickers": [e["ticker"] for e in chosen], "min": idea["min"], "max": idea["max"]}
-        sleeves.append(sleeve)
-        kept, merged = usable(chosen, cut_off)
-        effective[name] = kept
-        for first, second, value in merged:
-            warnings.append(
-                f"In {name}, {second} moves almost exactly like {first} ({value:.2f}), "
-                "so the optimizer keeps only one of the two."
-            )
-        if idea["kind"] == "core" and len(kept) == 1:
-            warnings.append(
-                f"{name} has one usable ETF, so the optimizer can only size it, not spread risk inside it. "
-                "Tick ETFs with different exposures."
-            )
-        reach = len(kept) * cap
-        if sleeve["min"] > reach + 1e-9:
-            problems.append(
-                f"{name} needs at least {sleeve['min']:.0%} but its {len(kept)} usable ETF(s), "
-                f"each capped at {cap:.0%}, can hold {reach:.0%}. Tick more ETFs, lower its minimum "
-                "or raise the largest position."
-            )
-    if not sleeves:
-        problems.append("No ETF is ticked yet. Tick at least one ETF in the ETFs step.")
-    floors = sum(s["min"] for s in sleeves)
-    if floors > 1 + 1e-9:
-        problems.append(f"The ideas' minimums add up to {floors:.0%}, more than the whole portfolio.")
-    tickers = list(dict.fromkeys(t for s in sleeves for t in s["tickers"]))
-
-    by_class: dict[str, list[str]] = {}
-    for ticker in dict.fromkeys(t for kept in effective.values() for t in kept):
-        by_class.setdefault(classes.get(ticker, "unknown"), []).append(ticker)
-    for name, target in parameters["allocation"].items():
-        if target <= 0:
-            continue
-        held = by_class.get(name, [])
-        if not held:
-            problems.append(
-                f"The target puts {target:.0%} in {name.replace('_', ' ')}, but no ticked ETF is "
-                f"{name.replace('_', ' ')}. Tick one, or change the target allocation."
-            )
-        elif len(held) * cap < target - parameters["allocation_tolerance"] - 1e-9:
-            problems.append(
-                f"{target:.0%} in {name.replace('_', ' ')} needs more than {len(held)} usable ETF(s) capped at "
-                f"{cap:.0%} each. Tick more {name.replace('_', ' ')} ETFs with different exposures, "
-                "or raise the largest position."
-            )
-        else:
-            # Each idea's ceiling limits what its ETFs of this class can hold together.
-            parts = [
-                (s, min(s["max"], cap * sum(1 for t in effective[s["name"]] if classes.get(t) == name)))
-                for s in sleeves
-                if any(classes.get(t) == name for t in effective[s["name"]])
-            ]
-            room = sum(r for _, r in parts)
-            low = target - parameters["allocation_tolerance"]
-            if room < low - 1e-9:
-                limits = ", ".join(f"{s['name']} at most {s['max']:.0%}" for s, _ in parts)
-                problems.append(
-                    f"{name.replace('_', ' ').capitalize()} needs at least {low:.0%}, but the ideas holding "
-                    f"it allow {room:.0%} ({limits}). Raise their limits in the ETFs step."
-                )
-    missing = [t for t in parameters["required_tickers"] if t not in tickers]
-    if missing:
-        warnings.append(f"Must hold lists {', '.join(missing)}, which no idea includes; it is ignored.")
-    return {"sleeves": sleeves, "tickers": tickers, "classes": classes, "problems": problems, "warnings": warnings}
+def size_band(value: float | None) -> str:
+    """The portfolio's size as a band: Claude is never told the amount."""
+    if not value:
+        return "unknown"
+    for limit, label in ((25_000, "under $25k"), (100_000, "$25k to $100k"), (500_000, "$100k to $500k")):
+        if value < limit:
+            return label
+    return "$500k or more"
 
 
 # ---------- What Claude is told ----------
@@ -562,153 +413,6 @@ def research_context(
     return context
 
 
-def etf_context(plan: dict[str, Any], held: list[str]) -> dict[str, Any]:
-    """What the ETF skill is told."""
-    parameters = plan["parameters"]
-    return {
-        "as_of": datetime.now().date().isoformat(),
-        "research_summary": plan["summary"],
-        "ideas": [
-            {k: i[k] for k in ("id", "title", "kind", "thesis", "risks", "hints", "feedback")} for i in selected(plan)
-        ],
-        "feedback": plan["feedback"],
-        "portfolio": {
-            "target_allocation": parameters["allocation"],
-            "held": held,
-            "max_position_weight": parameters["max_position_weight"],
-        },
-        "previous": {
-            idea_id: [{"ticker": e["ticker"], "chosen": e["chosen"]} for e in etfs]
-            for idea_id, etfs in plan["etfs"].items()
-        } or None,
-    }
-
-
-# ---------- Review ----------
-
-
-def allocation_key(allocation: dict[str, Any] | None) -> str | None:
-    """What tells one allocation from the next; older ones have only their time."""
-    return allocation and (allocation.get("id") or allocation["created"])
-
-
-def size_band(value: float | None) -> str:
-    """The portfolio's size as a band: Claude is never told the amount."""
-    if not value:
-        return "unknown"
-    for limit, label in ((25_000, "under $25k"), (100_000, "$25k to $100k"), (500_000, "$100k to $500k")):
-        if value < limit:
-            return label
-    return "$500k or more"
-
-
-def review_context(plan: dict[str, Any], signals: dict[str, Any]) -> dict[str, Any]:
-    """What the review skill is told: the whole plan, with amounts turned into fractions of the portfolio."""
-    allocation = plan["allocation"]
-    result = allocation["result"]
-    summary = result["summary"]
-    value = summary.get("portfolio_value") or 0
-
-    def share(amount: float | None) -> float | None:
-        return amount / value if value and amount is not None else None
-
-    ideas = selected(plan)
-    return {
-        "as_of": datetime.now().date().isoformat(),
-        "allocation_made": allocation["created"],
-        "allocation_id": allocation_key(allocation),
-        "portfolio_size": size_band(value),
-        "research": {
-            "summary": plan["summary"],
-            "feedback": plan["feedback"],
-            "signals": signals_brief(signals),
-            "ideas": [
-                {k: i.get(k) for k in ("id", "title", "kind", "thesis", "risks", "confidence", "feedback", "min", "max")}
-                for i in ideas
-            ],
-        },
-        "etfs": {
-            "summary": plan["etf_summary"],
-            "ideas": {
-                i["id"]: {
-                    "note": i.get("etf_note", ""),
-                    "etfs": [
-                        {
-                            **{k: e.get(k) for k in ("ticker", "name", "asset_class", "role", "why", "chosen")},
-                            "facts": e.get("facts") and {
-                                k: e["facts"].get(k) for k in (
-                                    "expense_ratio", "history_years", "volatility", "return_1y",
-                                    "correlation_core", "flags", "twins",
-                                )
-                            },
-                        }
-                        for e in plan["etfs"].get(i["id"], [])
-                    ],
-                }
-                for i in ideas
-            },
-        },
-        "parameters": {k: v for k, v in plan["parameters"].items() if k not in ("min_trade_value", "commission_per_trade")},
-        "allocation": {
-            "optimizer": allocation["optimizer"],
-            "verdict": allocation["verdict"],
-            "summary": {
-                **{k: summary.get(k) for k in (
-                    "drift", "rebalance_threshold", "idle_cash_weight", "cash_threshold", "should_rebalance",
-                    "rebalance_reasons", "current_expense_ratio", "projected_expense_ratio",
-                )},
-                "transaction_cost": share(summary.get("total_transaction_cost")),
-                "cash_left": share(summary.get("residual_cash")),
-                "realized_gains": share(summary.get("realized_gains")),
-                "estimated_tax": share(summary.get("estimated_tax")),
-            },
-            "optimization": result["optimization"],
-            "by_class": {
-                "current": result["allocation"]["current_by_class"],
-                "target": result["allocation"]["target_by_class"],
-            },
-            "sleeves": result["allocation"]["sleeves"],
-            "weights": result["weights"],
-            "names": {t: e.get("name") for t, e in (result.get("etfs") or {}).items()},
-            "trades": [
-                {"ticker": t["ticker"], "action": t["action"],
-                 "weight_change": share(t["value"] if t["action"] == "BUY" else -t["value"])}
-                for t in result["trades"]
-            ],
-            "metrics": result["metrics"],
-            "backtest": result.get("backtest"),
-            "data": result.get("data"),
-            "warnings": allocation.get("warnings", []),
-        },
-    }
-
-
-def parse_review(output: dict[str, Any], allocation_id: str) -> dict[str, Any]:
-    """Claude's assessment, checked and trimmed."""
-    concerns = []
-    for raw in output.get("concerns") or []:
-        if not isinstance(raw, dict) or not _text(raw.get("title"), 120):
-            continue
-        concerns.append({
-            "title": _text(raw.get("title"), 120),
-            "detail": _text(raw.get("detail"), 1000),
-            "suggestion": _text(raw.get("suggestion"), 600),
-            "severity": raw.get("severity") if raw.get("severity") in SEVERITIES else "medium",
-            "step": raw.get("step") if raw.get("step") in REVIEW_STEPS else "none",
-        })
-    order = {s: n for n, s in enumerate(reversed(SEVERITIES))}
-    concerns.sort(key=lambda c: order[c["severity"]])  # stable: Claude's order within a severity
-    verdict = output.get("verdict")
-    return {
-        "allocation": allocation_id,
-        "made": now_stamp(),
-        "verdict": verdict if verdict in VERDICTS else "adjust",
-        "summary": _text(output.get("summary"), 1500),
-        "strengths": [_text(t, 400) for t in (output.get("strengths") or [])[:6] if _text(t, 400)],
-        "concerns": concerns[:8],
-    }
-
-
 # ---------- Routes ----------
 
 
@@ -720,8 +424,10 @@ def add_plan_routes(
     lock: threading.Lock,
     market_factory: Callable[[], MarketData],
     claude: list[str],
-    start_optimization: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], None],
+    start_optimization: Callable[[dict[str, Any], dict[str, Any], dict[str, str], dict[Any, Any] | None], None],
+    evaluate: Callable[[dict[str, Any], dict[str, str], Path, dict[Any, Any]], dict[str, Any]],
     snapshot: Callable[[str | None], dict[str, Any]],
+    base_url: str,
 ) -> tuple[Callable[[str | None], dict[str, Any] | None], Callable[[], dict[str, Any]]]:
     """Register the plan API on ``app``.
 
@@ -733,15 +439,19 @@ def add_plan_routes(
         lock: Lock shared with the rest of the app for file writes.
         market_factory: Market data source; replaceable in tests.
         claude: The Claude Code command, e.g. ``["claude"]``.
-        start_optimization: Starts the engine for a plan with its settings
-            and sleeves; called with the lock held.
+        start_optimization: Starts the engine on a plan's final setup, with
+            its settings (sleeves included), asset classes and the build's
+            market data; called with the lock held.
+        evaluate: Runs the engine once for a trial and returns its report,
+            warnings and risk shares, without touching the session.
         snapshot: The app's full state for a plan, for responses.
+        base_url: Where this app listens, for Claude to reach its tools.
 
     Returns:
         Functions giving the state of one plan and of the Claude runner.
     """
     job: dict[str, Any] = {"status": "idle", "plan": None, "kind": None, "started": None, "stage": "", "error": None}
-    live: dict[str, Any] = {"progress": None, "stop": None, "process": None}
+    live: dict[str, Any] = {"progress": None, "stop": None, "process": None, "build": None}
 
     def held_tickers() -> list[str]:
         return [h.ticker for h in store.load_portfolio().holdings]
@@ -750,19 +460,18 @@ def add_plan_routes(
         if not plan_id or not plans.exists(plan_id):
             return None
         plan = plans.load(plan_id)
-        runs = {"review": None}
+        runs = {}
         for kind, run in plan["runs"].items():
             runs[kind] = run and {**run, "fresh": run["status"] == "done" and is_fresh(run["finished"]),
                                   "fresh_until": fresh_until(run["finished"])}
+        build = plan["build"]
         return {
             **plan,
             "runs": runs,
             "folder": str(plans.folder(plan_id)),
-            "build": build_sleeves(plan, plan["parameters"]),
-            "etfs_stale": bool(plan["runs"]["etfs"]) and plan["etf_inputs"] != etf_inputs(plan),
+            "check": limit_problems(plan),
+            "build_stale": bool(build and build.get("status") == "done") and build.get("limits_key") != limits_key(plan),
             "signals": cache.load()["signals"],
-            "review": plan.get("review"),
-            "review_stale": bool(plan.get("review")) and plan["review"]["allocation"] != allocation_key(plan["allocation"]),
         }
 
     def agent_state() -> dict[str, Any]:
@@ -789,16 +498,18 @@ def add_plan_routes(
             if job["status"] == "running" and job["plan"] == plan_id:
                 raise HTTPException(status_code=409, detail="Claude is working on this plan. Wait for it or stop it.")
             plan = plans.load(plan_id)
+            if plan["step"] == "done":
+                raise HTTPException(status_code=409, detail="This plan was recorded. Start a new plan.")
             try:
                 change(plan)
             except SettingsError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
-            if back_to and plan["step"] != "done" and step_index(plan["step"]) > step_index(back_to):
+            if back_to and step_index(plan["step"]) > step_index(back_to):
                 plan["step"] = back_to
             plans.save(plan)
         return snapshot(plan_id)
 
-    # ----- Claude runs -----
+    # ----- Market data for Claude's runs -----
 
     def signals_for(market: MarketData) -> dict[str, Any]:
         """Polena's regime and theme scan, reused for CACHE_DAYS."""
@@ -823,61 +534,76 @@ def add_plan_routes(
             cache.save(data)
         return data["signals"]
 
-    def add_facts(plan_id: str, market: MarketData) -> str | None:
-        """Fund facts for every proposed ETF, from the market; a note if they failed."""
-        plan = plans.load(plan_id)
-        tickers = list(dict.fromkeys(e["ticker"] for etfs in plan["etfs"].values() for e in etfs))
-        if not tickers:
-            return None
-        cores = [i["id"] for i in selected(plan) if i["kind"] == "core"]
-        core = [e["ticker"] for i in cores for e in plan["etfs"].get(i, []) if e["role"] == "primary"] or ["SPY"]
-        try:
-            data = cache.load()
-            now = datetime.now()
-            info = {}
-            job["stage"] = f"Checking fund details for {len(tickers)} ETFs"
-            for ticker in tickers:
-                cached = data["etf_info"].get(ticker)
-                if cached and is_fresh(cached.get("fetched_at"), now):
-                    info[ticker] = cached
-                else:
-                    info[ticker] = data["etf_info"][ticker] = {**market.info(ticker), "fetched_at": now_stamp(now)}
-            job["stage"] = "Fetching five years of prices"
-            prices = market.prices(list(dict.fromkeys(tickers + core + ["SPY"])), 5)
-            rows = score_candidates(tickers, prices, info, core, plan["parameters"]["min_history_days"])
-            pairs = twin_pairs(plan, prices)
-        except Exception as error:  # facts are a help, not a requirement
-            return f"Fund facts could not be fetched: {error}"
-        by_ticker = {r["ticker"]: r for r in rows}
+    def fund_info(tickers: list[str], market: MarketData) -> dict[str, dict[str, Any]]:
+        """Fund details from the market, reused for CACHE_DAYS."""
+        data = cache.load()
+        now = datetime.now()
+        info = {}
+        for ticker in tickers:
+            cached = data["etf_info"].get(ticker)
+            if cached and is_fresh(cached.get("fetched_at"), now):
+                info[ticker] = cached
+            else:
+                info[ticker] = {**market.info(ticker), "fetched_at": now_stamp(now)}
         with lock:
             fresh = cache.load()
-            fresh["etf_info"].update(data["etf_info"])
+            fresh["etf_info"].update(info)
             cache.save(fresh)
+        return info
+
+    # ----- Claude runs -----
+
+    def new_build_run(plan_id: str, folder: Path) -> BuildRun:
+        def load() -> dict[str, Any]:
+            with lock:
+                return plans.load(plan_id)
+
+        def update(change: Callable[[dict[str, Any]], None]) -> None:
+            with lock:
+                plan = plans.load(plan_id)
+                change(plan)
+                plans.save(plan)
+
+        return BuildRun(plan_id, folder, load, update, evaluate, market_factory, fund_info, held_tickers())
+
+    def finish_build(plan_id: str, output: dict[str, Any], run: BuildRun) -> None:
+        """Check Claude's setup against the limits, keep its account, and run it as the allocation."""
+        with lock:
             plan = plans.load(plan_id)
-            for etfs in plan["etfs"].values():
-                for etf in etfs:
-                    row = by_ticker.get(etf["ticker"])
-                    if row:
-                        etf["facts"] = {k: row[k] for k in (
-                            "name", "expense_ratio", "total_assets", "dollar_volume", "history_days",
-                            "history_years", "volatility", "return_1y", "correlation_core", "score", "flags",
-                        )}
-                        etf["name"] = etf["name"] or row.get("name") or ""
-            for idea_id, etfs in plan["etfs"].items():
-                for etf in etfs:
-                    if etf.get("facts") is not None:
-                        etf["facts"]["twins"] = pairs.get((idea_id, etf["ticker"]), [])
+            try:
+                setup = check_setup(output.get("setup"), plan, backtest=True)
+            except SetupError as error:
+                raise RuntimeError("Claude's final setup does not keep your limits: " + " ".join(error.problems)) from error
+        job["stage"] = "Checking fund facts"
+        missing = [t for t in setup.tickers if t not in plan["facts"]]
+        if missing:
+            run.fund_facts({"tickers": missing})  # its failure is only a missing fact
+        with lock:
+            plan = plans.load(plan_id)
+            plan["build"].update(parse_build(output, setup, held_tickers()), status="done", finished=now_stamp())
             plans.save(plan)
-        return None
+            run_final(plan, setup.settings, setup, run.memo)
+
+    def run_final(plan: dict[str, Any], settings: dict[str, Any], setup: Any, memo: dict[Any, Any] | None) -> None:
+        """Start the engine on the final setup; called with the lock held."""
+        session = store.load_state()["session"]
+        if session and session.get("plan") != plan["id"]:
+            raise RuntimeError(f"A session from {session['created'][:10]} is still open. Record or discard it, then run the setup.")
+        (plans.folder(plan["id"]) / "etfs.json").write_text(json.dumps(setup.tickers, indent=2) + "\n")
+        plan["allocation"] = None
+        plan["step"] = "allocation"
+        plans.save(plan)
+        sleeves = [{k: s[k] for k in ("name", "tickers", "min", "max")} for s in setup.sleeves]
+        start_optimization(plan, {**settings, "sleeves": sleeves}, setup.classes, memo)
 
     def work(plan_id: str, kind: str, options: dict[str, Any], folder: Path) -> None:
         progress: Progress = live["progress"]
-        skill = {"research": SKILL, "etfs": ETF_SKILL, "review": REVIEW_SKILL}[kind]
         record: dict[str, Any] = {"id": uuid.uuid4().hex[:10], "started": now_stamp(), "finished": None, "status": "failed",
                                   "options": options, "folder": str(folder)}
         result: dict[str, Any] = {}
         note = None
         revise = False
+        mcp_url = None
         try:
             market = market_factory()
             if kind == "research":
@@ -886,46 +612,39 @@ def add_plan_routes(
                     plan = plans.load(plan_id)
                     revise = bool(plan["ideas"]) and options.get("revise", False)
                     context = research_context(plan, signals, held_tickers(), options, revise)
-            elif kind == "etfs":
-                with lock:
-                    plan = plans.load(plan_id)
-                    context = etf_context(plan, held_tickers())
             else:
+                job["stage"] = "Reading your holdings"
+                holdings = holdings_brief(store.load_portfolio(), market)
                 with lock:
                     plan = plans.load(plan_id)
-                    if not plan["allocation"]:
-                        raise RuntimeError("The allocation was discarded before Claude could read it.")
-                    context = review_context(plan, cache.load()["signals"])
+                    context = build_context(
+                        plan, plan["build_previous"], holdings, signals_brief(cache.load()["signals"]), options.get("note", "")
+                    )
+                mcp_url = f"{base_url}/mcp/{live['build'].token}"
             folder.mkdir(parents=True, exist_ok=True)
             (folder / "context.json").write_text(json.dumps(context, indent=2))
             job["stage"] = "Claude is working"
+            skill = SKILL if kind == "research" else BUILD_SKILL
             result = run_claude(
-                build_command(claude, options["budget"], options["model"], skill), folder, progress,
+                build_command(claude, options["budget"], options["model"], skill, mcp_url), folder, progress,
                 live["stop"], on_start=lambda process: live.update(process=process),
             )
             output = result["structured_output"]
-            with lock:
-                plan = plans.load(plan_id)
-                if kind == "research":
+            if kind == "research":
+                with lock:
+                    plan = plans.load(plan_id)
                     plan["ideas"] = parse_ideas(output, plan["ideas"] if revise else [])
                     plan["summary"] = _text(output.get("summary"), 4000)
-                elif kind == "review":
-                    plan["review"] = parse_review(output, context["allocation_id"])
-                else:
-                    plan["etfs"], notes = parse_etfs(output, plan)
-                    for idea in plan["ideas"]:
-                        idea["etf_note"] = notes.get(idea["id"], "")
-                    plan["etf_summary"] = _text(output.get("summary"), 3000)
-                    plan["etf_inputs"] = etf_inputs(plan)
-                plans.save(plan)
-            if kind == "etfs":
-                note = add_facts(plan_id, market)
+                    plans.save(plan)
+            else:
+                job["stage"] = "Running Claude's setup with the backtest"
+                finish_build(plan_id, output, live["build"])
             record.update(status="done", note=note)
         except ResearchFailed as error:
             result = error.result
             record.update(status="stopped" if live["stop"].is_set() else "failed", error=str(error))
         except Exception as error:  # the owner needs the reason, whatever it is
-            record.update(error=str(error) or type(error).__name__)
+            record.update(error=str(error) or (error.detail if isinstance(error, HTTPException) else type(error).__name__))
         report = find_report(folder, (result.get("structured_output") or {}).get("report")) if folder.exists() else None
         record.update(
             finished=now_stamp(),
@@ -937,11 +656,11 @@ def add_plan_routes(
         with lock:
             plan = plans.load(plan_id)
             plan["runs"][kind] = record
-            if kind == "etfs" and record["status"] == "done" and plan["step"] == "ideas":
-                plan["step"] = "etfs"
+            if kind == "build" and plan["build"] and plan["build"].get("status") == "running":
+                plan["build"]["status"] = record["status"]
             plans.save(plan)
         # Only now: a page polling the job must find the result saved.
-        live.update(process=None)
+        live.update(process=None, build=None)
         done = record["status"] == "done"
         job.update(status="idle" if done else "failed", error=None if done else record.get("error"), stage="")
 
@@ -961,7 +680,8 @@ def add_plan_routes(
             while archive.exists():
                 archive, n = folder.with_name(f"{kind}-{stamp}-{n}"), n + 1
             folder.rename(archive)
-        live.update(progress=Progress(), stop=threading.Event(), process=None)
+        live.update(progress=Progress(), stop=threading.Event(), process=None,
+                    build=new_build_run(plan_id, folder) if kind == "build" else None)
         job.update(status="running", plan=plan_id, kind=kind, started=time.time(), stage="Starting", error=None)
         threading.Thread(target=work, args=(plan_id, kind, options, folder), daemon=True).start()
 
@@ -984,7 +704,7 @@ def add_plan_routes(
                 plan["runs"]["research"] = {**source["runs"]["research"], "from_plan": source["id"]}
                 plan["summary"] = source["summary"]
                 plan["ideas"] = [
-                    {**i, "status": "proposed", "feedback": ""} for i in source["ideas"]
+                    {**i, "status": "proposed", "feedback": ""} for i in source["ideas"] if not i.get("from_build")
                 ]
                 plan["step"] = "ideas"
             plans.folder(plan["id"]).mkdir(parents=True, exist_ok=True)
@@ -1010,46 +730,81 @@ def add_plan_routes(
             plans.save(plan)
         return snapshot(plan_id)
 
-    @app.post("/api/plans/{plan_id}/etfs", status_code=202)
-    def post_etfs(plan_id: str, raw: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Next from the ideas: ask Claude for ETFs unless nothing changed since it last answered."""
+    @app.post("/api/plans/{plan_id}/build", status_code=202)
+    def post_build(plan_id: str, raw: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Ask Claude to build the allocation inside the plan's limits, continuing from its last build."""
         raw = raw or {}
         with lock:
             plan = plans.load(plan_id)
-            if not selected(plan):
-                raise HTTPException(status_code=422, detail="Select at least one idea first.")
-            run = plan["runs"]["etfs"]
-            unchanged = run and run["status"] == "done" and plan["etf_inputs"] == etf_inputs(plan)
-            if unchanged and not raw.get("refresh"):
-                if step_index(plan["step"]) < step_index("etfs"):
-                    plan["step"] = "etfs"
-                    plans.save(plan)
-                return snapshot(plan_id)
+            if plan["step"] == "done":
+                raise HTTPException(status_code=409, detail="This plan was recorded. Start a new plan.")
+            if step_index(plan["step"]) < step_index("limits"):
+                raise HTTPException(status_code=409, detail="Set the limits first.")
+            problems = limit_problems(plan)["problems"]
+            if problems:
+                raise HTTPException(status_code=422, detail=" ".join(problems))
+            session = store.load_state()["session"]
+            if session and session.get("plan") != plan_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"A session from {session['created'][:10]} is still open. Record or discard it first.",
+                )
             try:
                 options = read_options({k: raw[k] for k in ("model", "budget") if k in raw}, cache.load()["agent_options"])
             except SettingsError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
-            start(plan_id, "etfs", {**options, "skills": [], "focus": ""})
-            # The ETFs step shows the run while it works.
-            if step_index(plan["step"]) < step_index("etfs"):
-                plan["step"] = "etfs"
-                plans.save(plan)
+            start(plan_id, "build", {**options, "skills": [], "focus": "", "note": _text(raw.get("note"), MAX_TEXT)})
+            if plan["build"] and plan["build"].get("setup"):
+                plan["build_previous"] = plan["build"]
+            plan["build"] = {
+                "run": plan_id + "/" + now_stamp(), "status": "running", "started": now_stamp(),
+                "limits_key": limits_key(plan), "trials": [], "concerns": [], "requests": [],
+            }
+            plan["step"] = "allocation"
+            plans.save(plan)
         return snapshot(plan_id)
 
-    @app.post("/api/plans/{plan_id}/review", status_code=202)
-    def post_review(plan_id: str, raw: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Ask Claude to assess the plan's allocation; nothing in the plan changes."""
-        raw = raw or {}
+    @app.post("/api/plans/{plan_id}/build/run", status_code=202)
+    def post_final(plan_id: str) -> dict[str, Any]:
+        """Run Claude's last good setup again, for example after the engine failed or a session was discarded."""
         with lock:
+            if job["status"] == "running" and job["plan"] == plan_id:
+                raise HTTPException(status_code=409, detail="Claude is working on this plan. Wait for it or stop it.")
             plan = plans.load(plan_id)
-            if not plan["allocation"] or plan["allocation"]["verdict"] == "none":
-                raise HTTPException(status_code=409, detail="There is no allocation to assess. Optimize first.")
+            if plan["step"] == "done":
+                raise HTTPException(status_code=409, detail="This plan was recorded. Start a new plan.")
+            # A build that failed has no setup; the one before it still stands.
+            build = next((b for b in (plan["build"], plan["build_previous"]) if b and b.get("setup")), None)
+            if build is None:
+                raise HTTPException(status_code=409, detail="Claude has not built an allocation for this plan yet.")
             try:
-                options = read_options({k: raw[k] for k in ("model", "budget") if k in raw}, cache.load()["agent_options"])
-            except SettingsError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from error
-            start(plan_id, "review", {**options, "skills": [], "focus": ""})
+                setup = check_setup(build["setup"], plan, backtest=True)
+                run_final(plan, setup.settings, setup, None)
+            except SetupError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Claude's setup no longer keeps your limits: " + " ".join(error.problems) + " Build again.",
+                ) from error
+            except RuntimeError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
         return snapshot(plan_id)
+
+    @app.post("/mcp/{token}")
+    def mcp(token: str, body: Any = Body(None)) -> Response:
+        """Polena's tools for the build Claude is running, over MCP."""
+        run: BuildRun | None = live["build"]
+        if run is None or job["status"] != "running" or not secrets.compare_digest(run.token, token):
+            raise HTTPException(status_code=404, detail="No build is running at this address.")
+        messages = body if isinstance(body, list) else [body]
+        answers = [a for a in (handle_rpc(run, m) for m in messages) if a is not None]
+        if not answers:
+            return Response(status_code=202)
+        return JSONResponse(answers if isinstance(body, list) else answers[0])
+
+    @app.get("/mcp/{token}")
+    def mcp_stream(token: str) -> Response:
+        """No server-sent stream: every answer comes with its request."""
+        return Response(status_code=405, headers={"Allow": "POST"})
 
     @app.delete("/api/plans/{plan_id}/run")
     def stop_run(plan_id: str) -> dict[str, Any]:
@@ -1075,21 +830,21 @@ def add_plan_routes(
 
     @app.post("/api/plans/{plan_id}/step")
     def post_step(plan_id: str, raw: dict[str, Any]) -> dict[str, Any]:
-        """Move forward one step where nothing has to run: research to ideas, ETFs to parameters, allocation to orders."""
+        """Move forward one step where nothing has to run: research to ideas, ideas to limits, allocation to orders."""
         target = raw.get("step")
         with lock:
             plan = plans.load(plan_id)
-            moves = {"ideas": "research", "parameters": "etfs", "orders": "allocation"}
+            moves = {"ideas": "research", "limits": "ideas", "orders": "allocation"}
             if target not in moves or plan["step"] != moves[target]:
                 raise HTTPException(status_code=409, detail="That step is not next.")
             if target == "ideas" and not plan["ideas"]:
                 raise HTTPException(status_code=422, detail="There are no ideas yet. Run the research first.")
-            if target == "parameters" and not build_sleeves(plan, plan["parameters"])["sleeves"]:
-                raise HTTPException(status_code=422, detail="Tick at least one ETF first.")
+            if target == "limits" and not selected(plan):
+                raise HTTPException(status_code=422, detail="Select at least one idea first.")
             if target == "orders":
                 session = store.load_state()["session"]
                 if not session or session.get("plan") != plan_id:
-                    raise HTTPException(status_code=422, detail="Optimize first; there is no order list for this plan.")
+                    raise HTTPException(status_code=422, detail="There is no order list for this plan yet.")
             plan["step"] = target
             plans.save(plan)
         return snapshot(plan_id)
@@ -1118,7 +873,8 @@ def add_plan_routes(
             if idea["min"] > idea["max"]:
                 raise SettingsError("The minimum cannot be above the maximum.")
 
-        back = "etfs" if set(raw) <= {"min", "max"} else "ideas"
+        # A limit leaves the plan where it is; the allocation shows it was built under others.
+        back = None if set(raw) <= {"min", "max"} else "ideas"
         return edit(plan_id, change, back)
 
     @app.put("/api/plans/{plan_id}/feedback")
@@ -1128,65 +884,54 @@ def add_plan_routes(
 
         return edit(plan_id, change, "ideas")
 
-    @app.patch("/api/plans/{plan_id}/etfs/{idea_id}")
-    def patch_etfs(plan_id: str, idea_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+    @app.put("/api/plans/{plan_id}/limits")
+    def put_limits(plan_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """The owner's limits; Claude's own choices are not changed here."""
         def change(plan: dict[str, Any]) -> None:
-            etfs = plan["etfs"].get(idea_id)
-            if etfs is None:
-                raise HTTPException(status_code=404, detail="There are no ETFs for that idea.")
-            chosen = set(clean_tickers(raw.get("chosen"), "Chosen ETFs"))
-            unknown = chosen - {e["ticker"] for e in etfs}
-            if unknown:
-                raise SettingsError(f"{', '.join(sorted(unknown))} was not proposed for this idea.")
-            for etf in etfs:
-                ticked = etf["ticker"] in chosen
-                if ticked != etf["chosen"]:
-                    etf["decided"] = True  # the owner's own choice, kept when Claude is asked again
-                etf["chosen"] = ticked
+            mine = {k: v for k, v in raw.items() if k in LIMIT_KEYS}
+            checked = validate_settings({**plan["parameters"], **mine, "sleeves": []})
+            plan["parameters"] = {k: v for k, v in checked.items() if k != "sleeves"}
 
-        return edit(plan_id, change, "etfs")
+        return edit(plan_id, change)
 
-    @app.put("/api/plans/{plan_id}/parameters")
-    def put_parameters(plan_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+    @app.patch("/api/plans/{plan_id}/requests/{request_id}")
+    def patch_request(plan_id: str, request_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Accept or reject a change Claude asked for; accepting makes the change."""
+        decision = raw.get("decision")
+
         def change(plan: dict[str, Any]) -> None:
-            plan["parameters"] = {
-                k: v for k, v in validate_settings({**plan["parameters"], **raw, "sleeves": []}).items() if k != "sleeves"
-            }
+            if decision not in DECISIONS:
+                raise SettingsError(f"Unknown decision: {decision}.")
+            request = next((r for r in (plan["build"] or {}).get("requests", []) if r["id"] == request_id), None)
+            if request is None:
+                raise HTTPException(status_code=404, detail="That request is not in the latest build.")
+            if request["decision"] == "accepted" and decision != "accepted":
+                raise SettingsError("It is already applied. Change the limit itself to undo it.")
+            if decision == "accepted" and request["decision"] != "accepted":
+                apply_request(plan, request)
+            request["decision"] = decision
 
-        return edit(plan_id, change, "parameters")
+        return edit(plan_id, change)
 
-    @app.post("/api/plans/{plan_id}/optimize", status_code=202)
-    def post_optimize(plan_id: str, raw: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Save the parameters and run the engine inside the plan's sleeves."""
-        with lock:
-            plan = plans.load(plan_id)
-            if step_index(plan["step"]) < step_index("parameters"):
-                raise HTTPException(status_code=409, detail="Finish the ETFs step first.")
-            if plan["step"] == "done":
-                raise HTTPException(status_code=409, detail="This plan was recorded. Start a new plan.")
-            try:
-                parameters = {
-                    k: v for k, v in validate_settings({**plan["parameters"], **(raw or {}), "sleeves": []}).items()
-                    if k != "sleeves"
-                }
-            except SettingsError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from error
-            built = build_sleeves(plan, parameters)
-            if built["problems"]:
-                raise HTTPException(status_code=422, detail=" ".join(built["problems"]))
-            session = store.load_state()["session"]
-            if session and session.get("plan") != plan_id:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"A session from {session['created'][:10]} is still open. Record or discard it first.",
-                )
-            plan["parameters"] = parameters
-            plan["step"] = "allocation"
-            plan["allocation"] = None
-            plans.save(plan)
-            (plans.folder(plan_id) / "etfs.json").write_text(json.dumps(built["tickers"], indent=2) + "\n")
-            start_optimization(plan, parameters, built)
-        return snapshot(plan_id)
+    @app.post("/api/plans/{plan_id}/vetoes")
+    def post_veto(plan_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Keep an ETF out of the next build, with the owner's reason for Claude."""
+        def change(plan: dict[str, Any]) -> None:
+            tickers = clean_tickers([raw.get("ticker")], "Ticker")
+            if not tickers:
+                raise SettingsError("Which ETF?")
+            if tickers[0] in plan["parameters"]["required_tickers"]:
+                raise SettingsError(f"{tickers[0]} is in Must hold. Take it out of the limits first.")
+            plan["vetoed"][tickers[0]] = _text(raw.get("note"), 400)
+
+        return edit(plan_id, change)
+
+    @app.delete("/api/plans/{plan_id}/vetoes/{ticker}")
+    def delete_veto(plan_id: str, ticker: str) -> dict[str, Any]:
+        def change(plan: dict[str, Any]) -> None:
+            plan["vetoed"].pop(ticker.upper(), None)
+
+        return edit(plan_id, change)
 
     @app.post("/api/research/skills")
     def post_skills(refresh: bool = False) -> dict[str, Any]:

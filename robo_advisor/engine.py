@@ -1,6 +1,6 @@
 """Rebalancing engine - orchestrates the full portfolio rebalancing workflow."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pandas as pd
@@ -16,7 +16,7 @@ from robo_advisor.costs.transaction import (
 )
 from robo_advisor.data.fetcher import DataFetcher
 from robo_advisor.data.history import select_estimation_window
-from robo_advisor.models.constraints import AllocationConstraints
+from robo_advisor.models.constraints import AllocationConstraints, Sleeve
 from robo_advisor.models.etf_universe import ETF, ETFUniverse
 from robo_advisor.models.portfolio import Portfolio
 from robo_advisor.optimization.base import (
@@ -160,7 +160,8 @@ class RebalancingEngine:
             cost_horizon_years: Years over which a one-off trading cost is
                 spread when weighed against annual expected return.
             sell_outside_universe: Sell holdings that are not in the ETF
-                universe instead of keeping them as candidates.
+                universe. Otherwise they may be kept or reduced, never
+                added to, and are sold only when that is worth its cost.
             run_backtest: Whether to run the walk-forward backtest.
             backtest_train_days: History required before the first backtest
                 optimization.
@@ -551,6 +552,33 @@ class RebalancingEngine:
             current_portfolio_returns, benchmark_returns
         )
 
+        # A holding outside the universe that moves almost exactly like an
+        # ETF of a sleeve is the same position in another fund (GLD next to
+        # GLDM), so it counts toward that sleeve's limits.
+        if not self.sell_outside_universe and constraints.sleeves:
+            constraints = replace(
+                constraints,
+                sleeves=self._absorb_twins(
+                    constraints.sleeves,
+                    returns[optimizable_tickers],
+                    [t for t in outside_universe if t in optimizable_tickers],
+                ),
+            )
+
+        # A holding outside the universe may be kept or reduced, never added
+        # to: nobody chose it for this portfolio. Its cap is its current
+        # weight, in the share of the portfolio the optimizer allocates.
+        if not self.sell_outside_universe:
+            caps = {
+                t: min(1.0, current_weights.get(t, 0.0) / investable)
+                for t in outside_universe
+                if t in optimizable_tickers
+            }
+            if caps:
+                constraints = replace(
+                    constraints, max_weights={**constraints.max_weights, **caps}
+                )
+
         # Run optimization
         print(f"Running {optimizer_method} optimization...")
         optimizer = self.create_optimizer(optimizer_method, **optimizer_params)
@@ -582,6 +610,12 @@ class RebalancingEngine:
             )
 
         optimization_failed = not optimization_result.success
+        capped = [t for t in outside_universe if t in constraints.max_weights]
+        if optimization_failed and any(t in optimization_result.message for t in capped):
+            optimization_result.message += (
+                " Holdings outside the ETF list may be kept or reduced but not "
+                "added to; add them to the list to let the optimizer buy more."
+            )
         if optimization_failed:
             # Without a solution there is nothing to trade towards. Keep the
             # current holdings as the target so no orders are generated.
@@ -722,6 +756,39 @@ class RebalancingEngine:
             rebalance_reasons=rebalance_reasons,
             sleeves=sleeves,
         )
+
+    def _absorb_twins(
+        self, sleeves: list[Sleeve], returns: pd.DataFrame, outside: list[str]
+    ) -> list[Sleeve]:
+        """Sleeves widened by the outside holdings that copy one of their ETFs.
+
+        A holding joins every sleeve holding an ETF whose daily returns it
+        follows above ``max_correlation``.
+        """
+        if not outside:
+            return sleeves
+        correlation = returns.corr()
+        widened = []
+        for sleeve in sleeves:
+            members = [t for t in sleeve.tickers if t in correlation.columns and t not in outside]
+            joined = {}
+            for ticker in outside:
+                if ticker in sleeve.tickers or not members:
+                    continue
+                twin = max(members, key=lambda m: correlation.loc[ticker, m])
+                value = float(correlation.loc[ticker, twin])
+                if value > self.max_correlation:
+                    joined[ticker] = (twin, value)
+            for ticker, (twin, value) in joined.items():
+                print(
+                    f"Warning: counting {ticker} in {sleeve.name} "
+                    f"({value:.2f} correlated with {twin}): it is the same "
+                    "position in another fund"
+                )
+            widened.append(
+                replace(sleeve, tickers=sleeve.tickers | set(joined)) if joined else sleeve
+            )
+        return widened
 
     @staticmethod
     def _sleeve_report(

@@ -70,6 +70,9 @@ class AllocationConstraints:
         excluded_tickers: Tickers to exclude from optimization.
         required_tickers: Tickers that must be included in portfolio.
         sleeves: Groups of ETFs with bounds on their combined weight.
+        max_weights: A lower cap than ``max_position_weight`` for some
+            tickers, for example a holding that may be kept or reduced but
+            not added to.
     """
 
     asset_class_targets: dict[str, float] = field(default_factory=dict)
@@ -81,6 +84,7 @@ class AllocationConstraints:
     excluded_tickers: set[str] = field(default_factory=set)
     required_tickers: set[str] = field(default_factory=set)
     sleeves: list[Sleeve] = field(default_factory=list)
+    max_weights: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate constraints."""
@@ -111,6 +115,10 @@ class AllocationConstraints:
             raise ValueError(
                 "min_positions x min_position_weight cannot exceed 100%"
             )
+
+        bad = sorted(t for t, w in self.max_weights.items() if not 0.0 <= w <= 1.0)
+        if bad:
+            raise ValueError(f"Weight caps must be between 0 and 1: {', '.join(bad)}")
 
         self.excluded_tickers = set(self.excluded_tickers)
         self.required_tickers = set(self.required_tickers)

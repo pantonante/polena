@@ -416,7 +416,7 @@ function tally(session) {
   }
   if (session.verdict === "none") {
     return `<div class="tally" id="tally">
-      <p>Nothing to record<span>Change the parameters or the ETFs and optimize again.</span></p>
+      <p>Nothing to record<span>Change your limits or ask Claude to build again.</span></p>
       <div class="actions">
         <button class="button button--primary" data-action="discard-confirm">Close this session</button>
       </div></div>`;
@@ -899,12 +899,11 @@ const group = (id, title, open, body) => `<details class="group" data-group="${i
 const PLAN_STEPS = [
   ["research", "Research"],
   ["ideas", "Ideas"],
-  ["etfs", "ETFs"],
-  ["parameters", "Parameters"],
+  ["limits", "Limits"],
   ["allocation", "Allocation"],
   ["orders", "Orders"],
 ];
-const STEP_LABEL = Object.fromEntries(PLAN_STEPS);
+const STEP_LABEL = { ...Object.fromEntries(PLAN_STEPS), etfs: "Limits", parameters: "Limits" };
 const stepAt = (step) => (step === "done" ? PLAN_STEPS.length : PLAN_STEPS.findIndex(([key]) => key === step));
 const P = () => S.plan;
 const A = () => S.agent;
@@ -912,6 +911,7 @@ const agentBusy = () => A().job.status === "running";
 const claudeOnPlan = (kind) => agentBusy() && A().job.plan === P().id && (!kind || A().job.kind === kind);
 const engineOnPlan = () => S.job.status === "running" && S.job.plan === P().id;
 const chosenIdeas = () => P().ideas.filter((i) => i.status === "selected");
+const ideaById = (id) => P().ideas.find((i) => i.id === id);
 const planUrl = (step) => `#plan/${P().id}/${step}`;
 const planDate = (plan) => {
   const d = new Date(plan.created);
@@ -944,9 +944,12 @@ function stepNav() {
   const facts = {
     research: plan.runs.research && plan.runs.research.status === "done" ? plural(plan.ideas.length, "idea") : "",
     ideas: plan.ideas.length ? `${chosenIdeas().length} selected` : "",
-    etfs: plan.build.tickers.length ? plural(plan.build.tickers.length, "ETF") : "",
-    parameters: reached > stepAt("parameters") ? STRATEGIES[plan.parameters.optimizer] : "",
-    allocation: plan.allocation ? { rebalance: "Rebalance", hold: "Hold", none: "No result" }[plan.allocation.verdict] : "",
+    limits: reached > stepAt("limits") ? (plan.build_stale ? "Changed" : "Set") : "",
+    allocation: claudeOnPlan("build")
+      ? "Building"
+      : plan.allocation
+        ? { rebalance: "Rebalance", hold: "Hold", none: "No result" }[plan.allocation.verdict]
+        : "",
     orders: plan.step === "done" ? "Recorded" : "",
   };
   return `<nav class="steps" aria-label="Plan steps"><ol>${PLAN_STEPS.map(([key, label], index) => {
@@ -960,21 +963,40 @@ function claudeLive() {
   const job = A().job;
   const c = job.counts || {};
   const tally = [
+    c.trials ? plural(c.trials, "trial") : "",
     c.researchers ? plural(c.researchers, "researcher") : "",
     c.searches ? plural(c.searches, "search", "searches") : "",
     c.pages ? plural(c.pages, "page") + " read" : "",
   ]
     .filter(Boolean)
     .join(", ");
+  const WHO = { text: "Claude", thinking: "Thinking", result: "Result", plan: "Plan", warning: "Note" };
   const lines = (job.activity || [])
     .slice()
     .reverse()
-    .map((a) => (a.kind === "text" ? `<li class="said"><span class="who">Claude</span> ${esc(a.text)}</li>` : `<li>${esc(a.text)}</li>`))
+    .map((a) => {
+      const at = new Date(a.at * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const who = WHO[a.kind] ? `<span class="who">${WHO[a.kind]}</span> ` : "";
+      return `<li class="log--${esc(a.kind || "tool")}"><time>${at}</time><span>${who}${esc(a.text)}</span></li>`;
+    })
     .join("");
-  const stage = job.stage && job.stage !== "Claude is working" ? job.stage : `Working for ${minutes(job.elapsed)}`;
+  const working = job.stage && job.stage !== "Claude is working" ? job.stage : job.now || "Working";
+  const facts = [`${minutes(job.elapsed)} so far`, tally, job.thought_tokens ? `about ${Math.round(job.thought_tokens / 100) / 10}k thinking tokens` : ""]
+    .filter(Boolean)
+    .join(", ");
+  const todos = (job.todos || []).length
+    ? `<ol class="todos" aria-label="Claude's plan">${job.todos
+        .map((t) => `<li class="todo--${esc(t.status)}"><span aria-hidden="true">${t.status === "completed" ? "✓" : t.status === "in_progress" ? "▸" : "○"}</span> ${esc(t.content)}</li>`)
+        .join("")}</ol>`
+    : "";
+  const build = job.kind === "build" && P() && P().build ? P().build : null;
   return `<div id="agent-live">
-    <p class="stage" role="status">${esc(stage)}${tally ? `: ${esc(tally)}` : ""}.</p>
-    <ol class="activity" aria-label="Claude's log, newest first">${lines || "<li>Starting Claude Code</li>"}</ol>
+    <p class="stage" role="status"><strong>${esc(working.startsWith("Thinking:") ? "Thinking" : working)}</strong><span class="stage-facts">${esc(facts)}${job.model ? `, ${esc(job.model)}` : ""}</span></p>
+    ${job.thinking ? `<blockquote class="thinking-live" aria-live="off"><p>${esc(job.thinking)}</p></blockquote>` : ""}
+    ${todos}
+    ${build ? concernsBlock(build.concerns, "Concerns so far") + requestsBlock(build.requests, false) : ""}
+    <ol class="activity" aria-label="Claude's log, newest first">${lines || "<li><span>Starting Claude Code</span></li>"}</ol>
+    ${build && build.trials.length ? trialsTable(build.trials, null) : ""}
     <p class="help">Every event is also saved in <span class="path">events.jsonl</span> in the run's folder.</p>
     <div class="actions"><button class="button" data-action="claude-stop">Stop</button></div>
   </div>`;
@@ -982,7 +1004,10 @@ function claudeLive() {
 
 function runFacts(run) {
   if (!run) return "";
-  const counts = run.counts ? `, ${plural(run.counts.researchers, "researcher")} and ${plural(run.counts.searches, "search", "searches")}` : "";
+  const c = run.counts || {};
+  const counts = run.counts
+    ? `, ${[c.trials ? plural(c.trials, "trial") : "", c.researchers ? plural(c.researchers, "researcher") : "", c.searches ? plural(c.searches, "search", "searches") : ""].filter(Boolean).join(", ")}`
+    : "";
   return `${esc(fmtDate(run.finished || run.started))}, ${esc(minutes(run.duration_s))}, ${usd(run.cost_usd)} of usage${counts}.`;
 }
 
@@ -1020,20 +1045,29 @@ async function loadReport(key) {
 
 const MODEL_LABELS = { "": "Claude Code's default", opus: "Opus", sonnet: "Sonnet", fable: "Fable" };
 
-function researchForm(primary, label) {
+function modelField(id) {
   const o = A().options;
   const models = A()
     .models.map((m) => `<option value="${esc(m)}" ${o.model === m ? "selected" : ""}>${esc(MODEL_LABELS[m] || m)}</option>`)
     .join("");
+  return `<div class="field"><label for="${id}-model">Model</label><select id="${id}-model" name="model">${models}</select></div>`;
+}
+
+function budgetField(id, help) {
+  return `<div class="field"><label for="${id}-budget">Spending cap</label>
+    <div class="field-suffix"><span>$</span><input type="number" id="${id}-budget" name="budget" min="0.5" max="100" step="0.5" value="${A().options.budget}"></div>
+    <span class="help">${help}</span></div>`;
+}
+
+function researchForm(primary, label) {
+  const o = A().options;
   return `<form class="idea-form agent-form" data-form="research">
     <div class="field"><label for="agent-focus">Anything to look at</label>
       <textarea id="agent-focus" name="focus" rows="2" maxlength="1000" placeholder="Is Japan's reform story priced in? Do T-bills still beat intermediate Treasuries?">${esc(o.focus)}</textarea>
       <span class="help">Optional. Claude covers growth, inflation, rates, credit and the strongest and weakest themes anyway.</span></div>
     <div class="fields">
-      <div class="field"><label for="agent-model">Model</label><select id="agent-model" name="model">${models}</select></div>
-      <div class="field"><label for="agent-budget">Spending cap</label>
-        <div class="field-suffix"><span>$</span><input type="number" id="agent-budget" name="budget" min="0.5" max="100" step="0.5" value="${o.budget}"></div>
-        <span class="help">Claude Code stops the run here. A full deep research usually needs $5 to $15.</span></div>
+      ${modelField("agent")}
+      ${budgetField("agent", "Claude Code stops the run here. A full deep research usually needs $5 to $15.")}
       ${skillPicker()}
     </div>
     <div class="actions"><button class="button ${primary ? "button--primary" : ""}" type="submit" ${agentBusy() ? "disabled" : ""}>${esc(label)}</button>
@@ -1092,7 +1126,7 @@ function ideaCard(idea) {
     : "";
   return `<li class="idea idea--${idea.status}">
     <div class="idea-head">
-      <h3>${esc(idea.title)}</h3>
+      <h3>${esc(idea.title)}${idea.from_build ? ' <span class="tag-note">Claude asked for it</span>' : ""}</h3>
       <fieldset class="segmented"><legend class="visually-hidden">Decision on ${esc(idea.title)}</legend>${radios}</fieldset>
     </div>
     ${idea.thesis ? `<p class="idea-thesis">${esc(idea.thesis)}</p>` : ""}
@@ -1113,10 +1147,8 @@ function stepIdeas() {
     return ideas.length ? `<h2>${title}</h2><p class="section-note">${note}</p><ol class="ideas">${ideas.map(ideaCard).join("")}</ol>` : "";
   };
   const count = chosenIdeas().length;
-  const run = plan.runs.etfs;
-  const reuse = run && run.status === "done" && !plan.etfs_stale;
   return `<div class="lead"><div class="lead-text"><h1>Which ideas make sense?</h1>
-      <p>Select the ideas worth a place in the portfolio. Your notes go to Claude with them: in the next step it picks ETFs for each selected idea, and it can revise the list here first.</p></div></div>
+      <p>Select the ideas worth a place in the portfolio. They are what the portfolio is about: Claude builds the allocation from them, choosing the ETFs for each, and your notes go with them.</p></div></div>
     ${runFailure(plan.runs.research, "The revision")}
     ${group("core", "Core", "The broad base of the portfolio, covering each asset class of the target allocation.")}
     ${group("tilt", "Tilts", "Smaller positions on a trend, each with a ceiling on its weight.")}
@@ -1127,108 +1159,52 @@ function stepIdeas() {
     <div class="actions">
       <button class="button" data-action="research-revise" ${agentBusy() ? "disabled" : ""}>Revise the ideas with my notes</button>
       <span class="hint">Claude reruns the research where your notes ask for it.</span></div>
-    <div class="actions step-next">
-      <button class="button button--primary" data-action="etfs-next" ${!count || agentBusy() ? "disabled" : ""}>${
-        count ? (reuse ? `Next: ETFs for ${plural(count, "idea")}` : `Next: ask Claude for ETFs for ${plural(count, "idea")}`) : "Select at least one idea"
-      }</button>
-      ${count && !reuse ? '<span class="hint">Claude checks funds on the web; usually 3 to 10 minutes.</span>' : ""}</div>`;
+    <div class="actions step-next">${
+      count ? nextButton("limits", `Next: limits for ${plural(count, "idea")}`, "step") : '<button class="button button--primary" disabled>Select at least one idea</button>'
+    }</div>`;
 }
 
-/* ----- Step 3: ETFs ----- */
+/* ----- Step 3: limits ----- */
 
-function etfFacts(f, kind) {
-  if (!f) return `<p class="facts muted">Fund facts not available.</p>`;
-  if (!f.history_days) return `<p class="facts"><span class="flag">No price data. Check the ticker.</span></p>`;
-  const parts = [
-    `Fee ${f.expense_ratio == null ? "n/a" : pct(f.expense_ratio, 2)}`,
-    `size ${bigMoney(f.total_assets)}`,
-    `${bigMoney(f.dollar_volume)} traded a day`,
-    `${years(f.history_years)} of history`,
-    kind === "core" ? "" : `moves with the core ${f.correlation_core == null ? "n/a" : f.correlation_core.toFixed(2)}`,
-  ].filter(Boolean);
-  // A core ETF is compared with the core itself; that flag says nothing there.
-  const flags = f.flags.filter((flag) => kind !== "core" || !/with the core/i.test(flag));
-  const cutOff = P().parameters.max_correlation;
-  const twins = (f.twins || []).filter((t) => t.correlation > cutOff);
-  if (twins.length) {
-    flags.push(
-      `Moves almost exactly like ${twins.map((t) => `${t.ticker} (${t.correlation.toFixed(2)})`).join(" and ")}: the optimizer keeps only one of them`
-    );
-  }
-  return `<p class="facts">${esc(parts.join(" · "))}${f.score == null ? "" : ` · <strong>score ${Math.round(f.score)}</strong>`}</p>
-    ${flags.length ? `<p class="facts"><span class="flag">${esc(flags.join(". "))}.</span></p>` : ""}`;
-}
-
-function etfOption(idea, etf) {
-  const id = `etf-${idea.id}-${etf.ticker}`;
-  return `<li class="etf ${etf.chosen ? "is-chosen" : ""}">
-    <input type="checkbox" id="${esc(id)}" data-action-change="etf-choose" data-idea="${esc(idea.id)}" data-ticker="${esc(etf.ticker)}" ${etf.chosen ? "checked" : ""}>
-    <div>
-      <label for="${esc(id)}"><strong>${esc(etf.ticker)}</strong> ${esc(etf.name)}</label>
-      ${etf.role === "primary" ? '<span class="tag-note">most direct</span>' : ""}${etf.asset_class ? `<span class="tag-note">${esc(className(etf.asset_class))}</span>` : ""}
-      ${etf.why ? `<p class="why">${esc(etf.why)}</p>` : ""}
-      ${etfFacts(etf.facts, idea.kind)}
-    </div>
-  </li>`;
-}
-
-function boundsForm(idea) {
-  return `<form class="bounds" data-form="bounds" data-idea="${esc(idea.id)}">
-    <span class="bounds-label">Weight of this idea</span>
-    <label for="min-${esc(idea.id)}">at least</label>
-    <span class="field-suffix"><input type="number" id="min-${esc(idea.id)}" name="min" min="0" max="100" step="0.5" value="${+(idea.min * 100).toFixed(2)}"> %</span>
-    <label for="max-${esc(idea.id)}">at most</label>
-    <span class="field-suffix"><input type="number" id="max-${esc(idea.id)}" name="max" min="0" max="100" step="0.5" value="${+(idea.max * 100).toFixed(2)}"> %</span>
-    <button class="button button--small" type="submit">Save limits</button>
-  </form>`;
-}
-
-function stepEtfs() {
-  const plan = P();
-  const run = plan.runs.etfs;
-  if (claudeOnPlan("etfs")) {
-    return `<div class="lead"><div class="lead-text"><h1>Claude is choosing ETFs</h1><p>For ${plural(chosenIdeas().length, "idea")}, with your notes: several ETFs per idea that the optimizer can combine. Polena then checks fees, size, trading, history and how alike they move. Usually 3 to 10 minutes; you can leave this page.</p></div></div>${claudeLive()}`;
-  }
-  if (!run || run.status !== "done") {
-    return `<div class="lead"><div class="lead-text"><h1>ETFs</h1><p>Claude has not proposed ETFs for this plan yet.</p></div></div>
-      ${runFailure(run, "Choosing ETFs")}
-      <div class="actions"><button class="button button--primary" data-action="etfs-refresh" ${agentBusy() ? "disabled" : ""}>Ask Claude for ETFs</button></div>`;
-  }
-  const blocks = chosenIdeas()
-    .map((idea) => {
-      const etfs = plan.etfs[idea.id] || [];
-      return `<section class="idea-block">
-        <h2>${esc(idea.title)} <span class="tag-note">${KIND[idea.kind]}</span></h2>
-        ${idea.etf_note ? `<p class="section-note">${esc(idea.etf_note)}</p>` : ""}
-        ${etfs.length ? `<ul class="etf-list">${etfs.map((e) => etfOption(idea, e)).join("")}</ul>` : `<p class="muted">Claude proposed no ETF for this idea. Ask again with a note on the idea.</p>`}
-        ${boundsForm(idea)}
-      </section>`;
-    })
+function ideaBoundsTable() {
+  const rows = chosenIdeas()
+    .map(
+      (idea) => `<tr data-idea="${esc(idea.id)}">
+        <th scope="row">${esc(idea.title)}<span class="etf-name">${KIND[idea.kind]}${idea.confidence ? `, ${esc(idea.confidence)} confidence` : ""}</span></th>
+        <td class="num"><span class="field-suffix"><input type="number" name="idea-min" min="0" max="100" step="0.5" value="${+(idea.min * 100).toFixed(2)}" aria-label="${esc(idea.title)}: at least" inputmode="decimal"> %</span></td>
+        <td class="num"><span class="field-suffix"><input type="number" name="idea-max" min="0" max="100" step="0.5" value="${+(idea.max * 100).toFixed(2)}" aria-label="${esc(idea.title)}: at most" inputmode="decimal"> %</span></td>
+      </tr>`
+    )
     .join("");
-  const problems = plan.build.problems;
-  return `<div class="lead"><div class="lead-text"><h1>Which ETFs?</h1>
-      <p>Every ticked ETF is a candidate: the optimizer decides how much of each to hold, including none, and spreads risk across ETFs that behave differently. Untick only the ones you do not want held. Each idea keeps its ticked ETFs, together, between the limits under it.</p>
-      <p class="muted">${runFacts(run)}</p></div></div>
-    ${plan.etfs_stale ? `<div class="notice"><strong>Your ideas or notes changed since Claude chose these.</strong> Ask again to take them into account; your ticks are kept where the same ETF comes back.
-      <div class="actions"><button class="button button--small" data-action="etfs-refresh" ${agentBusy() ? "disabled" : ""}>Ask Claude again</button></div></div>` : ""}
-    ${run.note ? `<div class="notice">${esc(run.note)}</div>` : ""}
-    ${plan.etf_summary ? `<p class="agent-summary">${esc(plan.etf_summary)}</p>` : ""}
-    ${blocks}
-    ${problems.length ? `<div class="notice"><strong>Before optimizing.</strong><ul>${problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
-    <div class="actions step-next">${nextButton("parameters", "Next: parameters", "step", plan.build.tickers.length ? "" : "disabled")}
-      ${!plan.etfs_stale ? `<button class="button button--quiet" data-action="etfs-refresh" ${agentBusy() ? "disabled" : ""}>Ask Claude again</button>` : ""}</div>`;
+  return `<div class="table-wrap"><table class="bounds-table">
+    <thead><tr><th scope="col">Idea</th><th scope="col" class="num">At least</th><th scope="col" class="num">At most</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
 }
 
-/* ----- Step 4: parameters ----- */
+function checkBlock(check) {
+  return `${check.problems.length ? `<div class="notice" role="alert"><strong>Fix these before Claude builds.</strong><ul>${check.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
+    ${check.warnings.length ? `<div class="notice"><strong>Worth a look.</strong><ul>${check.warnings.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}`;
+}
 
-function stepParameters() {
+function buildFields(id) {
+  return `<div class="fields build-fields">
+      <div class="field field--wide"><label for="${id}-note">Anything Claude should know for this build</label>
+        <textarea id="${id}-note" name="note" rows="2" maxlength="2000" placeholder="I would rather hold fewer funds. Bonds are in a tax-sheltered account."></textarea>
+        <span class="help">Optional. Your notes on the ideas go to Claude anyway.</span></div>
+      ${modelField(id)}
+      ${budgetField(id, "Claude Code stops the run here. A build usually needs $2 to $8.")}
+    </div>`;
+}
+
+function stepLimits() {
   const plan = P();
   const s = plan.parameters;
   const fields = (html) => `<div class="fields">${html}</div>`;
   const blocked = S.session && S.session.plan !== plan.id;
-  return `<div class="lead"><div class="lead-text"><h1>Parameters</h1>
-      <p>The target allocation and how the optimizer weighs return, risk and costs. They start from your last plan and are saved with this one.</p></div></div>
-    ${blocked ? `<div class="notice"><strong>An order list from ${esc(fmtDate(S.session.created))} is still open.</strong> <a href="${S.session.plan ? `#plan/${S.session.plan}/orders` : "#session"}">Record or discard it</a> before optimizing this plan.</div>` : ""}
+  const busy = agentBusy() || engineOnPlan();
+  return `<div class="lead"><div class="lead-text"><h1>Your limits</h1>
+      <p>What the portfolio may not do. Claude chooses the ETFs, the objective and how the optimizer estimates return and risk, and tries setups until the allocation holds up. It may tighten these limits, never loosen them: when it thinks one should change, it asks you.</p></div></div>
+    ${blocked ? `<div class="notice"><strong>An order list from ${esc(fmtDate(S.session.created))} is still open.</strong> <a href="${S.session.plan ? `#plan/${S.session.plan}/orders` : "#session"}">Record or discard it</a> before building this plan.</div>` : ""}
     <h2>Portfolio</h2>
     ${holdingsTable()}
     <form id="params-form" class="params" novalidate>
@@ -1238,47 +1214,25 @@ function stepParameters() {
       <div class="actions"><button type="button" class="button button--small" data-action="alloc-add">Add asset class</button></div>
       ${fields(percentField("allocation_tolerance", "Tolerance", s.allocation_tolerance, "How far each class may sit from its target."))}
 
-      <h2>Strategy</h2>
-      ${fields(
-        selectField("optimizer", "Method", s.optimizer, Object.entries(STRATEGIES)) +
-          `<div class="field" data-for="mean_variance"><label for="f-mvo_mode">Objective</label>
-            <select id="f-mvo_mode" name="mvo_mode">
-              <option value="max_sharpe" ${s.mvo_mode === "max_sharpe" ? "selected" : ""}>Highest Sharpe ratio</option>
-              <option value="risk_aversion" ${s.mvo_mode === "risk_aversion" ? "selected" : ""}>Return against risk aversion</option>
-            </select></div>
-          <div data-for="mean_variance">${numberField("risk_aversion", "Risk aversion", s.risk_aversion, "Higher is more cautious. Used by the second objective.", 'min="0.01" step="0.5"')}</div>
-          <div data-for="risk_parity">${percentField("target_volatility", "Volatility target", s.target_volatility, "Optional. Met by holding cash, never leverage.")}</div>
-          <div data-for="min_cvar">${percentField("cvar_confidence", "Confidence level", s.cvar_confidence, "95% looks at the worst 5% of days.")}</div>
-          <div data-for="min_cvar">${percentField("min_expected_return", "Minimum return", s.min_expected_return, "Per year. 0 for none.")}</div>
-          <div data-for="min_cvar">${numberField("cvar_min_tail_obs", "Fewest tail days", s.cvar_min_tail_obs, "The worst days needed before it will optimize at all.", 'min="1" step="1"')}</div>`
-      )}
+      <h2>Ideas</h2>
+      <p class="section-note">The combined weight of each idea's ETFs. A tilt usually stays small; a core idea can take most of the portfolio.</p>
+      ${ideaBoundsTable()}
 
-      ${group("positions", "Position limits", true, fields(
+      ${group("positions", "Positions", true, fields(
         percentField("max_position_weight", "Largest position", s.max_position_weight, "Cap on any single ETF.") +
-          percentField("min_position_weight", "Smallest position", s.min_position_weight, "Anything held is at least this.") +
           numberField("min_positions", "Fewest positions", s.min_positions, "", 'min="1" step="1"') +
           numberField("max_positions", "Most positions", s.max_positions, "Blank for no limit.", 'min="1" step="1"') +
-          checkField("sell_outside_universe", "Sell holdings that are not in this plan", s.sell_outside_universe, "Otherwise they stay candidates and are sold only if it is worth the cost.") +
-          tickersField("excluded_tickers", "Never hold", s.excluded_tickers, "Tickers to leave out, separated by commas.")
+          tickersField("required_tickers", "Must hold", s.required_tickers, "Tickers Claude must use, separated by commas.") +
+          tickersField("excluded_tickers", "Never hold", s.excluded_tickers, "Tickers Claude may not use, separated by commas.")
       ))}
 
-      ${group("estimates", "Estimates", false, fields(
-        numberField("lookback_years", "Years of history", s.lookback_years, "Fetched for the estimates.", 'min="1" max="20" step="1"') +
-          numberField("min_history_days", "Shortest history", s.min_history_days, "Trading days. Younger ETFs are left out.", 'min="20" step="1"') +
-          selectField("return_estimator", "Expected returns", s.return_estimator, [["shrunk", "Shrunk towards a common prior"], ["historical", "Historical average"]], "Historical averages are noisy; shrinking is the safer default.") +
-          numberField("prior_sharpe", "Prior Sharpe ratio", s.prior_sharpe, "Assumed for every ETF.", 'min="0" step="0.05"') +
-          numberField("prior_years", "Prior weight", s.prior_years, "In years of data.", 'min="0" step="1"') +
-          checkField("shrink_covariance", "Shrink the covariance estimate", s.shrink_covariance, "Ledoit-Wolf. Off uses the raw sample.") +
-          percentField("max_correlation", "Duplicate cut-off", s.max_correlation, "Two ETFs correlated above this count as one, and only one is kept.") +
-          percentField("risk_free_rate", "Cash interest rate", s.risk_free_rate, "The risk-free rate.", 0.25)
-      ))}
-
-      ${group("trading", "Trading costs", false, fields(
+      ${group("trading", "Costs and tax", false, fields(
         numberField("min_trade_value", "Smallest order", s.min_trade_value, "Dollars.", 'min="0" step="50"') +
           numberField("commission_per_trade", "Commission", s.commission_per_trade, "Dollars per order.", 'min="0" step="0.5"') +
           numberField("spread_bps", "Bid-ask spread", s.spread_bps, "Basis points.", 'min="0" step="1"') +
           percentField("tax_rate", "Tax on gains", s.tax_rate, "0 if tax-sheltered.") +
-          numberField("cost_horizon_years", "Cost horizon", s.cost_horizon_years, "Years over which trading costs and taxes are expected to pay back.", 'min="0.05" step="0.25"')
+          numberField("cost_horizon_years", "Cost horizon", s.cost_horizon_years, "Years over which trading costs and taxes are expected to pay back.", 'min="0.05" step="0.25"') +
+          percentField("risk_free_rate", "Cash interest rate", s.risk_free_rate, "The risk-free rate.", 0.25)
       ))}
 
       ${group("schedule", "Schedule and triggers", false, fields(
@@ -1287,119 +1241,298 @@ function stepParameters() {
           percentField("cash_threshold", "Cash trigger", s.cash_threshold, "Uninvested cash that calls for investing.")
       ))}
 
-      ${group("backtest", "Backtest", false, fields(
-        checkField("run_backtest", "Run the out-of-sample backtest", s.run_backtest, "Adds a few seconds.") +
+      ${group("evidence", "Evidence", false, fields(
+        numberField("min_history_days", "Shortest history", s.min_history_days, "Trading days. Younger ETFs are left out.", 'min="20" step="1"') +
+          checkField("run_backtest", "Backtest the final allocation out of sample", s.run_backtest, "Claude may also backtest its trials.") +
           numberField("backtest_train_days", "First fit after", s.backtest_train_days, "Trading days.", 'min="20" step="1"') +
           numberField("backtest_rebalance_days", "Re-fit every", s.backtest_rebalance_days, "Trading days.", 'min="1" step="1"')
       ))}
 
-      ${sleevesTable(plan.build.sleeves, false)}
-      ${plan.build.problems.length ? `<div class="notice" role="alert"><strong>Fix these first.</strong><ul>${plan.build.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
+      ${checkBlock(plan.check)}
+      <h2>Build</h2>
+      <p class="section-note">Claude picks ETFs for each idea, compares objectives and runs Polena's optimizer trial after trial; you see its trials and concerns as they come. Polena then runs the setup it settles on with the backtest. Usually 5 to 20 minutes.</p>
+      ${buildFields("limits")}
       <p class="error-text" id="params-error" role="alert"></p>
       <div class="actions step-next">
-        <button class="button button--primary" type="submit" data-run="1" ${engineOnPlan() || blocked || plan.build.problems.length ? "disabled" : ""}>Optimize</button>
+        <button class="button button--primary" type="submit" data-run="1" ${busy || blocked || plan.check.problems.length ? "disabled" : ""}>Save and ask Claude to build</button>
         <button class="button" type="submit">Save</button>
-        <span class="hint" id="params-dirty" aria-live="polite">Fetches prices and takes about half a minute.</span>
+        <span class="hint" id="params-dirty" aria-live="polite">${agentBusy() && !claudeOnPlan() ? "Claude is busy with another plan." : ""}</span>
       </div>
     </form>`;
 }
 
-/* ----- Step 5: allocation ----- */
+/* ----- Step 4: allocation ----- */
+
+const VERDICTS = {
+  sound: ["Sound", "Does what you set out to do, inside your limits."],
+  adjust: ["Worth adjusting", "One of Claude's requests would clearly improve it."],
+  rethink: ["Rethink", "Your limits or ideas cannot give a sound allocation as they stand."],
+};
+const SEVERITY = { high: "High", medium: "Medium", low: "Low" };
+const ORDER = { high: 0, medium: 1, low: 2 };
+
+function concernsBlock(concerns, title = null) {
+  if (!concerns || !concerns.length) return "";
+  const sorted = [...concerns].sort((a, b) => ORDER[a.severity] - ORDER[b.severity]);
+  return `<section class="concerns-block"><h3>${esc(title || plural(concerns.length, "concern"))}</h3><ol class="concerns">${sorted
+    .map(
+      (c) => `<li class="concern concern--${esc(c.severity)}">
+        <p class="concern-head"><span class="severity">${SEVERITY[c.severity]}</span> <strong>${esc(c.title)}</strong>${c.trial ? ` <span class="muted">trial ${c.trial}</span>` : ""}</p>
+        ${c.detail ? `<p>${esc(c.detail)}</p>` : ""}
+      </li>`
+    )
+    .join("")}</ol></section>`;
+}
+
+function describeRequest(r) {
+  const c = r.change;
+  if (r.kind === "idea_bounds") return `${c.title}: from ${pct(c.was[0], 0)}–${pct(c.was[1], 0)} to ${pct(c.min, 0)}–${pct(c.max, 0)}`;
+  if (r.kind === "asset_classes") {
+    const mix = Object.entries(c.allocation).map(([k, v]) => `${className(k)} ${pct(v, 0)}`).join(", ");
+    return `Target ${mix}, tolerance ${pct(c.tolerance, 0)}`;
+  }
+  if (r.kind === "limits" || r.kind === "positions") {
+    return Object.keys(c.was)
+      .map((k) => {
+        const [label, show] = LIMIT_LABELS[k] || [k, (v) => String(v)];
+        return `${label} ${show(c.was[k])} to ${show(c[k])}`;
+      })
+      .join("; ")
+      .replace(/^./, (x) => x.toUpperCase());
+  }
+  if (r.kind === "new_idea") return `Add “${c.title}” (${KIND[c.kind].toLowerCase()}, ${pct(c.min, 0)} to ${pct(c.max, 0)})`;
+  if (r.kind === "drop_idea") return `Drop “${c.title}”`;
+  return "A suggestion";
+}
+
+const share = (v) => pct(v, (v * 100) % 1 ? 1 : 0);
+const LIMIT_LABELS = {
+  max_position_weight: ["largest position", share],
+  min_positions: ["fewest positions", String],
+  max_positions: ["most positions", (v) => (v == null ? "no limit" : String(v))],
+  excluded_tickers: ["never hold", (v) => v.join(", ") || "none"],
+  required_tickers: ["must hold", (v) => v.join(", ") || "none"],
+  spread_bps: ["bid-ask spread", (v) => `${v} bp`],
+  commission_per_trade: ["commission", usd],
+  min_trade_value: ["smallest order", (v) => moneyWhole.format(v)],
+  tax_rate: ["tax on gains", share],
+  cost_horizon_years: ["cost horizon", (v) => plural(v, "year")],
+  rebalance_threshold: ["drift trigger", share],
+  cash_threshold: ["cash trigger", share],
+  cadence_months: ["rebalance every", (v) => plural(v, "month")],
+  risk_free_rate: ["cash interest rate", (v) => pct(v, 2)],
+  min_history_days: ["shortest history", (v) => `${v} trading days`],
+  run_backtest: ["backtest", (v) => (v ? "on" : "off")],
+  backtest_train_days: ["first fit after", (v) => `${v} trading days`],
+  backtest_rebalance_days: ["re-fit every", (v) => `${v} trading days`],
+};
+
+const DECIDED = { accepted: "Accepted, and applied to your limits.", rejected: "Rejected." };
+
+function requestsBlock(requests, decide) {
+  if (!requests || !requests.length) return "";
+  const items = requests
+    .map((r) => {
+      const actions = decide && r.decision === "open"
+        ? `<div class="actions"><button class="button button--small" data-action="request-decide" data-request="${esc(r.id)}" data-decision="accepted">${r.kind === "other" ? "Noted" : "Accept"}</button>
+            <button class="button button--quiet button--small" data-action="request-decide" data-request="${esc(r.id)}" data-decision="rejected">Reject</button></div>`
+        : r.decision !== "open"
+          ? `<p class="request-decision">${DECIDED[r.decision]}</p>`
+          : "";
+      return `<li class="request request--${esc(r.decision)}">
+        <p class="request-head"><strong>${esc(describeRequest(r))}</strong>${r.trial ? ` <span class="muted">trial ${r.trial}</span>` : ""}</p>
+        <p>${esc(r.reason)}</p>
+        ${r.expected ? `<p class="concern-fix">${esc(r.expected)}</p>` : ""}
+        ${actions}
+      </li>`;
+    })
+    .join("");
+  const open = requests.filter((r) => r.decision === "open").length;
+  const note = decide && open
+    ? `<p class="section-note">Claude cannot change your limits itself. Accepting makes the change; then build again, and Claude continues from this allocation.</p>`
+    : "";
+  return `<section class="requests-block"><h3>Claude asks you to change ${plural(requests.length, "limit")}</h3>${note}<ol class="requests">${items}</ol></section>`;
+}
+
+function trialsTable(trials, chosen) {
+  const rows = [...trials]
+    .reverse()
+    .map((t) => {
+      const what = t.note || (t.method ? `${STRATEGIES[t.method]}, ${plural(t.etfs, "ETF")}` : "");
+      if (!t.solved) {
+        return `<tr class="trial--failed"><th scope="row">${t.n}</th><td>${esc(what)}<span class="etf-name">${esc(t.error || "No portfolio")}</span></td>
+          <td class="num muted" colspan="5">${t.method ? "Not solved" : "Refused"}</td></tr>`;
+      }
+      return `<tr ${t.n === chosen ? 'class="trial--chosen"' : ""}><th scope="row">${t.n}${t.n === chosen ? '<span class="etf-name">chosen</span>' : ""}</th>
+        <td>${esc(what)}${t.backtest ? '<span class="etf-name">with backtest</span>' : ""}</td>
+        <td class="num">${ratio(t.sharpe)}</td><td class="num">${pct(t.volatility)}</td>
+        <td class="num">${pct(t.largest)}</td><td class="num">${t.effective == null ? "n/a" : t.effective.toFixed(1)}</td>
+        <td class="num">${pct(t.turnover)}</td></tr>`;
+    })
+    .join("");
+  return `<div class="table-wrap"><table class="trials">
+    <thead><tr><th scope="col">Trial</th><th scope="col">What it tested</th><th scope="col" class="num">Sharpe</th><th scope="col" class="num">Volatility</th>
+      <th scope="col" class="num">Largest</th><th scope="col" class="num">Effective positions</th><th scope="col" class="num">Turnover</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>
+    <p class="help">Sharpe ratio and volatility are the optimizer's in-sample estimates. Effective positions is how many equal positions the weights amount to.</p>`;
+}
+
+function setupLine(setup) {
+  const o = setup.objective;
+  const e = setup.estimates;
+  let objective = STRATEGIES[o.method];
+  if (o.method === "mean_variance") objective += o.mvo_mode === "max_sharpe" ? ", highest Sharpe ratio" : `, risk aversion ${o.risk_aversion}`;
+  if (o.method === "risk_parity" && o.target_volatility) objective += `, volatility target ${pct(o.target_volatility, 0)}`;
+  if (o.method === "min_cvar") objective += `, worst ${pct(1 - o.cvar_confidence, 0)} of days`;
+  const estimates = `${e.return_estimator === "shrunk" ? "shrunk" : "historical"} returns over ${plural(e.lookback_years, "year")}`;
+  const t = setup.tighter || {};
+  const tighter = [
+    t.max_position_weight != null ? `largest position ${pct(t.max_position_weight, 0)}` : "",
+    t.min_positions != null ? `at least ${t.min_positions} positions` : "",
+    t.max_positions != null ? `at most ${t.max_positions} positions` : "",
+    ...Object.entries(t.ideas || {}).map(([id, b]) => `${(ideaById(id) || { title: id }).title} ${pct(b.min, 0)} to ${pct(b.max, 0)}`),
+  ].filter(Boolean);
+  const sells = setup.sell_outside_ideas ? " Sells every holding that is in no idea." : "";
+  return `${objective}; ${estimates}.${sells}${tighter.length ? ` Tighter than your limits: ${tighter.join(", ")}.` : ""}`;
+}
+
+function etfsBlock(build) {
+  const plan = P();
+  const target = plan.allocation && plan.allocation.result ? plan.allocation.result.weights.target : {};
+  const held = new Set(S.portfolio.holdings.map((h) => h.ticker));
+  const byIdea = {};
+  build.etfs.forEach((e) => (byIdea[e.idea] = byIdea[e.idea] || []).push(e));
+  const blocks = Object.entries(byIdea)
+    .map(([id, etfs]) => {
+      const idea = ideaById(id) || { title: id, kind: "tilt" };
+      const items = etfs
+        .map((e) => {
+          const f = plan.facts[e.ticker];
+          const facts = f
+            ? [
+                `Fee ${f.expense_ratio == null ? "n/a" : pct(f.expense_ratio, 2)}`,
+                `size ${bigMoney(f.total_assets)}`,
+                f.history_years ? `${years(f.history_years)} of history` : "",
+                f.score == null ? "" : `score ${Math.round(f.score)}`,
+              ].filter(Boolean).join(" · ")
+            : "";
+          const vetoed = e.ticker in plan.vetoed;
+          return `<li class="etf etf--plain ${(target[e.ticker] || 0) > 0.0005 ? "is-chosen" : ""}">
+            <div>
+              <p class="etf-head"><strong>${esc(e.ticker)}</strong> ${esc(e.name || (f && f.name) || "")}
+                ${held.has(e.ticker) ? '<span class="tag-held">you hold this</span>' : ""}<span class="tag-note">${esc(className(e.asset_class))}</span>
+                <span class="etf-weight">${pct(target[e.ticker] || 0)}</span></p>
+              ${e.why ? `<p class="why">${esc(e.why)}</p>` : ""}
+              ${facts ? `<p class="facts">${esc(facts)}</p>` : ""}
+              ${f && f.flags && f.flags.length ? `<p class="facts"><span class="flag">${esc(f.flags.join(". "))}.</span></p>` : ""}
+              ${vetoed ? `<p class="facts"><span class="flag">Vetoed for the next build.</span></p>` : `<details class="veto"><summary>Veto</summary>
+                <form class="veto-form" data-form="veto" data-ticker="${esc(e.ticker)}">
+                  <label for="veto-${esc(e.ticker)}">Why, for Claude</label>
+                  <input type="text" id="veto-${esc(e.ticker)}" name="note" maxlength="400" placeholder="Too small a fund; I prefer accumulating share classes.">
+                  <button class="button button--small" type="submit">Keep it out of the next build</button></form></details>`}
+            </div></li>`;
+        })
+        .join("");
+      return `<section class="idea-block"><h3>${esc(idea.title)} <span class="tag-note">${KIND[idea.kind] || ""}</span></h3><ul class="etf-list">${items}</ul></section>`;
+    })
+    .join("");
+  const vetoes = Object.entries(plan.vetoed);
+  const vetoList = vetoes.length
+    ? `<p class="section-note">Vetoed: ${vetoes
+        .map(([t, note]) => `<strong>${esc(t)}</strong>${note ? ` (${esc(note)})` : ""} <button class="button button--quiet button--small" data-action="unveto" data-ticker="${esc(t)}">Allow again</button>`)
+        .join(" ")}</p>`
+    : "";
+  return `<h2>The ETFs Claude chose</h2>
+    <p class="section-note">Each is a candidate the optimizer may hold, including at 0%. Veto one to keep it out of the next build; Claude reads your reason.</p>
+    ${blocks}${vetoList}`;
+}
+
+function holdingsNotes(build) {
+  if (!build.holdings.length) return "";
+  return `<h2>What happens to your holdings</h2>
+    <ul class="held-list">${build.holdings.map((h) => `<li><strong>${esc(h.ticker)}</strong><p class="why">${esc(h.note)}</p></li>`).join("")}</ul>`;
+}
+
+function buildAgainForm(label, primary) {
+  const busy = agentBusy() || engineOnPlan();
+  const blocked = S.session && S.session.plan !== P().id;
+  return `<form class="agent-form" data-form="build">
+    ${buildFields("again")}
+    <div class="actions"><button class="button ${primary ? "button--primary" : ""}" type="submit" ${busy || blocked || P().check.problems.length ? "disabled" : ""}>${esc(label)}</button>
+      ${agentBusy() && !claudeOnPlan() ? '<span class="hint">Claude is busy with another plan.</span>' : ""}
+      ${blocked ? '<span class="hint">Another plan has an open order list.</span>' : ""}</div>
+  </form>`;
+}
 
 function stepAllocation() {
   const plan = P();
+  if (claudeOnPlan("build")) {
+    return `<div class="lead"><div class="lead-text"><h1>Claude is building the allocation</h1>
+      <p>It picks ETFs for ${plural(chosenIdeas().length, "idea")}, compares objectives and tries setups on Polena's optimizer inside your limits. Concerns and requests appear here as soon as it raises them. Usually 5 to 20 minutes; you can leave this page.</p></div></div>${claudeLive()}`;
+  }
   if (engineOnPlan()) {
-    return `<div class="sheet-inner running" aria-busy="true"><div class="lead"><div class="lead-text"><h1>Optimizing</h1>
-      <p>Prices come from Yahoo Finance. This usually takes about half a minute.</p></div></div>
+    return `<div class="sheet-inner running" aria-busy="true"><div class="lead"><div class="lead-text"><h1>Running Claude's setup</h1>
+      <p>Polena runs the setup Claude settled on once more, with the out-of-sample backtest.</p></div></div>
       <p class="stage" id="stage" role="status">${esc(S.job.stage || "Starting")}</p>
       <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div></div>`;
   }
-  const failed = S.job.status === "failed" && S.job.plan === plan.id;
-  if (failed || !plan.allocation) {
-    return `<div class="lead"><div class="lead-text"><h1>No allocation yet</h1><p>Optimize from the parameters step.</p></div></div>
-      ${failed ? `<div class="notice" role="alert"><strong>The optimization did not finish.</strong> ${esc(S.job.error)}${
-        S.job.warnings.length ? `<ul>${S.job.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""
-      }</div>` : ""}
-      <div class="actions"><a class="button" href="${planUrl("parameters")}">Back to parameters</a></div>`;
+  const run = plan.runs.build;
+  const attempt = plan.build;
+  // A build that did not finish keeps what Claude found on the way; the last good one still stands.
+  const build = attempt && attempt.setup ? attempt : plan.build_previous && plan.build_previous.setup ? plan.build_previous : null;
+  const failedAttempt = attempt && !attempt.setup ? attempt : null;
+  const engineFailed = S.job.status === "failed" && S.job.plan === plan.id;
+  const failure = `${runFailure(run, "Claude's build")}
+    ${engineFailed ? `<div class="notice" role="alert"><strong>Claude's setup could not be run.</strong> ${esc(S.job.error)}
+      <div class="actions"><button class="button button--small" data-action="final-run">Run it again</button></div></div>` : ""}
+    ${failedAttempt ? concernsBlock(failedAttempt.concerns, "Concerns Claude raised before it stopped") + requestsBlock(failedAttempt.requests, false) : ""}`;
+
+  if (!build) {
+    return `<div class="lead"><div class="lead-text"><h1>No allocation yet</h1>
+        <p>Claude builds it inside your limits: it picks the ETFs, chooses the objective and tries setups on the optimizer until one holds up.</p></div></div>
+      ${failure}${checkBlock(plan.check)}${buildAgainForm("Ask Claude to build", true)}`;
   }
-  const session = S.session && S.session.plan === plan.id ? S.session : { ...plan.allocation, orders: [] };
-  const result = session.result;
-  const detail = session.verdict !== "none";
-  const count = session.orders.length;
-  return `${sessionLead(session)}
+
+  const session = S.session && S.session.plan === plan.id ? S.session : plan.allocation ? { ...plan.allocation, orders: [] } : null;
+  const result = session && session.result;
+  const detail = session && session.verdict !== "none";
+  const count = session ? session.orders.length : 0;
+  const [label, meaning] = VERDICTS[build.verdict];
+  const stale = plan.build_stale
+    ? `<div class="notice"><strong>Your limits changed since Claude built this.</strong> Build again for an allocation inside them; Claude continues from this one.</div>`
+    : "";
+  const lead = session
+    ? sessionLead(session)
+    : `<div class="lead"><div class="lead-text"><h1>Claude's setup has not been run</h1><p>Run it to see the allocation and the orders.</p></div></div>
+       <div class="actions"><button class="button button--primary" data-action="final-run">Run Claude's setup</button></div>`;
+  return `${lead}
+    ${stale}${failure}
+    <section class="review" id="claude-build">
+      <h2>How Claude built it</h2>
+      <p class="muted">${runFacts(build === attempt ? run : null) || ""}</p>
+      <p class="review-verdict review-verdict--${esc(build.verdict)}"><strong>${label}.</strong> ${esc(meaning)}</p>
+      ${build.summary ? `<p class="agent-summary">${esc(build.summary)}</p>` : ""}
+      <p class="setup-line"><strong>Setup.</strong> ${esc(setupLine(build.setup))}</p>
+      ${build.objective_why ? `<p>${esc(build.objective_why)}</p>` : ""}
+      ${build.strengths.length ? `<h3>What holds up</h3><ul class="review-points">${build.strengths.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+      ${requestsBlock(build.requests, true)}
+      ${concernsBlock(build.concerns)}
+    </section>
     ${detail ? `<h2>Allocation</h2>${session.verdict === "hold" ? holdAllocation(result, plan.parameters) : sessionAllocation(result)}` : ""}
     ${detail ? sleevesTable(result.allocation.sleeves, true) : ""}
-    ${detail ? `${portfolioSection(result)}${riskSection(result)}${backtestSection(result)}${reviewSection()}` : ""}
+    ${detail ? `${portfolioSection(result)}${riskSection(result)}${backtestSection(result)}` : ""}
+    ${etfsBlock(build)}
+    ${holdingsNotes(build)}
+    <h2>What Claude tried</h2>
+    ${build.trials.length ? trialsTable(build.trials, build.trial) : '<p class="section-note">No trial was recorded.</p>'}
+    ${build === attempt ? reportBlock("build") : ""}
+    <details class="agent-again" ${plan.build_stale ? "open" : ""}><summary>Build again<span>continues from this allocation</span></summary><div>${buildAgainForm("Ask Claude to build again", plan.build_stale)}</div></details>
     <div class="actions step-next">
       ${detail && S.session && S.session.plan === plan.id ? nextButton("orders", count ? `Next: ${plural(count, "order")}` : "Next: record the check", "step") : ""}
-      <a class="button ${detail ? "button--quiet" : ""}" href="${planUrl("parameters")}">Change the parameters</a></div>`;
+      <a class="button button--quiet" href="${planUrl("limits")}">Change your limits</a></div>`;
 }
 
-/* ----- Claude's assessment of the allocation ----- */
-
-const VERDICTS = {
-  sound: ["Sound", "Does what the plan set out to do."],
-  adjust: ["Worth adjusting", "One or more changes would clearly improve it."],
-  rethink: ["Rethink", "It contradicts the plan or rests on weak numbers."],
-};
-const SEVERITY = { high: "High", medium: "Medium", low: "Low" };
-const CHANGE_IN = { ideas: "Change the ideas", etfs: "Change the ETFs", parameters: "Change the parameters" };
-
-function reviewBody(review) {
-  const [label, meaning] = VERDICTS[review.verdict];
-  const strengths = review.strengths.length
-    ? `<h3>What holds up</h3><ul class="review-points">${review.strengths.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`
-    : "";
-  const concerns = review.concerns.length
-    ? `<h3>${plural(review.concerns.length, "concern")}</h3><ol class="concerns">${review.concerns
-        .map(
-          (c) => `<li class="concern concern--${esc(c.severity)}">
-          <p class="concern-head"><span class="severity">${SEVERITY[c.severity]}</span> <strong>${esc(c.title)}</strong></p>
-          <p>${esc(c.detail)}</p>
-          ${c.suggestion ? `<p class="concern-fix">${esc(c.suggestion)}${
-            CHANGE_IN[c.step] ? ` <a href="${planUrl(c.step)}">${CHANGE_IN[c.step]}</a>` : ""
-          }</p>` : ""}
-        </li>`
-        )
-        .join("")}</ol>`
-    : "";
-  return `<p class="review-verdict review-verdict--${esc(review.verdict)}"><strong>${label}.</strong> ${esc(meaning)}</p>
-    ${review.summary ? `<p class="agent-summary">${esc(review.summary)}</p>` : ""}
-    ${strengths}${concerns}`;
-}
-
-function reviewSection() {
-  const plan = P();
-  const run = plan.runs.review;
-  const review = plan.review;
-  const head = `<h2 id="review">Claude's assessment</h2>`;
-  if (claudeOnPlan("review")) {
-    return `<section class="review">${head}<p class="section-note">Claude is reading the plan, from the research to this allocation, its risk figures and the backtest. Usually 2 to 5 minutes; you can leave this page.</p>${claudeLive()}</section>`;
-  }
-  const busy = agentBusy() ? "disabled" : "";
-  const busyNote = agentBusy() ? '<span class="hint">Claude is busy with another plan.</span>' : "";
-  const ask = (label, primary) =>
-    `<div class="actions"><button class="button ${primary ? "" : "button--quiet"}" data-action="review-run" ${busy}>${label}</button>${busyNote}</div>`;
-  const failed = runFailure(run, "The assessment");
-  if (!review) {
-    return `<section class="review">${head}
-      <p class="section-note">A second opinion before you trade: Claude checks this allocation against your ideas, the ETFs you kept and your parameters, reads the risk figures and the backtest, and says what holds up and what you could change. Nothing in the plan changes. Up to $${A().options.budget.toFixed(2)} of usage.</p>
-      ${failed}${ask("Ask Claude to assess", true)}</section>`;
-  }
-  if (plan.review_stale) {
-    return `<section class="review">${head}
-      <div class="notice"><strong>This assessment was of an earlier allocation.</strong> Ask again to assess the one above.${ask("Assess this allocation", true)}</div>
-      ${failed}
-      <details class="review-old"><summary>The earlier assessment<span>${esc(fmtDate(review.made))}</span></summary>${reviewBody(review)}</details>
-    </section>`;
-  }
-  return `<section class="review">${head}
-    <p class="muted">${runFacts(run)}</p>
-    ${failed}${reviewBody(review)}${reportBlock("review")}
-    ${ask("Ask Claude again", false)}</section>`;
-}
-
-/* ----- Step 6: orders ----- */
+/* ----- Step 5: orders ----- */
 
 function stepOrders() {
   const plan = P();
@@ -1410,8 +1543,8 @@ function stepOrders() {
       <div class="actions"><button class="button button--primary" data-action="plan-new">Start a new plan</button><a class="button" href="#history">See the history</a></div>`;
   }
   if (!S.session || S.session.plan !== plan.id) {
-    return `<div class="lead"><div class="lead-text"><h1>No order list</h1><p>The order list was discarded. Optimize again from the parameters.</p></div></div>
-      <div class="actions"><a class="button button--primary" href="${planUrl("parameters")}">Back to parameters</a></div>`;
+    return `<div class="lead"><div class="lead-text"><h1>No order list</h1><p>The order list was discarded. Run Claude's setup again from the allocation.</p></div></div>
+      <div class="actions"><a class="button button--primary" href="${planUrl("allocation")}">Back to the allocation</a></div>`;
   }
   const session = S.session;
   const intro = session.orders.length
@@ -1427,40 +1560,21 @@ function stepOrders() {
 function planNotes() {
   const plan = P();
   const notes = [];
-  if (ui.step === "allocation" && S.session && S.session.plan === plan.id) notes.push(sessionNotes(S.session));
-  if (ui.step === "orders" && S.session && S.session.plan === plan.id) notes.push(sessionNotes(S.session));
+  if (["allocation", "orders"].includes(ui.step) && S.session && S.session.plan === plan.id) notes.push(sessionNotes(S.session));
   if (["research", "ideas"].includes(ui.step)) {
     notes.push(`<section class="note"><h2>Ideas are not forecasts</h2>
       <p>Themes that have already run tend to disappoint: specialized ETFs lost about 6% a year on a risk-adjusted basis in their first five years (Ben-David et al., 2023). Keep tilts small.</p></section>`);
     notes.push(`<section class="note"><h2>What Claude sees</h2><p>Polena's signals, your target allocation, the tickers you hold (no amounts), your ideas and notes. It runs in this plan's folder and may search the web and write there, nothing else.</p></section>`);
   }
-  if (ui.step === "etfs") {
-    notes.push(`<section class="note"><h2>Score</h2><p>Polena's own check of each fund: cost 35%, size 25%, daily trading 20%, history 20%. For a tilt, "moves with the core" is its correlation with the core's main ETFs; near 1 adds little.</p></section>`);
-    notes.push(`<section class="note"><h2>Near-duplicates</h2><p>Two ETFs of an idea whose daily returns correlate above ${pct(plan.parameters.max_correlation, 0)} count as one: the optimizer keeps only one of them. The cut-off is under Estimates in the parameters.</p></section>`);
+  if (ui.step === "limits") {
+    notes.push(`<section class="note"><h2>Yours and Claude's</h2><p>Yours: the ideas and everything on this page. Claude's: the ETFs for each idea, the objective (mean-variance, risk parity or minimum CVaR) and its settings, the estimates, and whether to sell holdings that fit no idea. Claude may tighten a limit for a trial; Polena refuses any setup that loosens one.</p></section>`);
   }
-  if (ui.step === "parameters") notes.push(strategyNote(plan.parameters, plan.build));
-  if (ui.step === "allocation" && plan.allocation && plan.allocation.verdict !== "none") {
-    notes.push(`<section class="note"><h2>What the assessment sees</h2><p>The whole plan: research, ideas and your notes, the ETFs with their facts, your parameters, and this allocation with its risk figures and backtest. Trades and costs go as shares of the portfolio with a size band, never in dollars.</p></section>`);
-  }
-  const etfsReady = plan.runs.etfs && plan.runs.etfs.status === "done" && !claudeOnPlan("etfs");
-  if (etfsReady && plan.build.warnings.length && ["etfs", "parameters"].includes(ui.step)) {
-    notes.push(`<section class="note"><h2>${plural(plan.build.warnings.length, "warning")}</h2><ul>${plan.build.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></section>`);
+  if (ui.step === "allocation" && (plan.build || claudeOnPlan("build"))) {
+    notes.push(`<section class="note"><h2>What Claude sees</h2><p>Your ideas and notes, your limits, the tickers you hold with their weights, and each trial's result. Trades and costs go as shares of the portfolio with its size as a band, never in dollars. It reaches the optimizer through Polena, on this machine only.</p></section>`);
+    notes.push(`<section class="note"><h2>In-sample figures</h2><p>Every trial is fitted and measured on the same past data, so its figures flatter it. The out-of-sample backtest of the final setup is the check.</p></section>`);
   }
   notes.push(`<section class="note"><h2>Saved</h2><p>Every step is saved as you go; come back to it from Plans. Folder: <span class="path">${esc(plan.folder)}</span>.</p></section>`);
   return notes.join("");
-}
-
-function strategyNote(s, build) {
-  let detail = "";
-  if (s.optimizer === "mean_variance") {
-    detail = s.mvo_mode === "max_sharpe" ? "Maximizes the Sharpe ratio." : `Risk aversion ${s.risk_aversion}.`;
-  } else if (s.optimizer === "risk_parity") {
-    detail = s.target_volatility ? `Volatility target ${pct(s.target_volatility, 0)}.` : "Equal risk per asset class.";
-  } else {
-    detail = `Minimizes losses in the worst ${pct(1 - s.cvar_confidence, 0)} of days.`;
-  }
-  return `<section class="note"><h2>${esc(STRATEGIES[s.optimizer])}</h2>
-    <p>${esc(detail)} No ETF above ${pct(s.max_position_weight, 0)} of the portfolio. Choosing from ${plural(build.tickers.length, "ETF")} in ${plural(build.sleeves.length, "sleeve")}.</p></section>`;
 }
 
 /* ----- Plans list ----- */
@@ -1480,7 +1594,7 @@ function renderPlans() {
     .join("");
   return `<div class="work"><div class="sheet">
     <div class="lead"><div class="lead-text"><h1>Plans</h1>
-      <p>A plan goes from research to orders: Claude researches the trends, you pick the ideas, Claude proposes ETFs, you pick those, then Polena optimizes and lists the trades. Each step is saved in the plan's folder, so you can stop and come back.</p></div></div>
+      <p>A plan goes from research to orders: Claude researches the trends, you pick the ideas and set the limits, Claude builds the allocation on Polena's optimizer inside them, and you place the trades. Each step is saved in the plan's folder, so you can stop and come back.</p></div></div>
     ${legacy ? `<div class="notice"><strong>An order list from ${esc(fmtDate(S.session.created))} is still open.</strong> It was made before plans. <a href="#session">Record or discard it</a>.</div>` : ""}
     <div class="actions">
       <button class="button button--primary" data-action="plan-new">Start a new plan</button>
@@ -1488,7 +1602,7 @@ function renderPlans() {
     </div>
     ${plans.length ? `<h2>Your plans</h2><ol class="plan-list">${rows}</ol>` : `<p class="empty"><strong>No plans yet</strong>Start one; the first step is Claude's research.</p>`}
   </div>
-  <aside class="shoulder" aria-label="Notes"><section class="note"><h2>Where plans live</h2><p>One folder per plan in <span class="path">${esc(S.plans_folder)}</span>, with Claude's reports, notes and every step's choices.</p></section></aside></div>`;
+  <aside class="shoulder" aria-label="Notes"><section class="note"><h2>Where plans live</h2><p>One folder per plan in <span class="path">${esc(S.plans_folder)}</span>, with Claude's reports, notes, trials and every step's choices.</p></section></aside></div>`;
 }
 
 function renderPlanView() {
@@ -1499,8 +1613,7 @@ function renderPlanView() {
   const body = {
     research: stepResearch,
     ideas: stepIdeas,
-    etfs: stepEtfs,
-    parameters: stepParameters,
+    limits: stepLimits,
     allocation: stepAllocation,
     orders: stepOrders,
   }[ui.step]();
@@ -1565,10 +1678,6 @@ const splitTickers = (text) =>
 function syncParamsForm() {
   const form = $("#params-form");
   if (!form) return;
-  const method = form.elements.optimizer.value;
-  form.querySelectorAll("[data-for]").forEach((element) => {
-    element.hidden = element.dataset.for !== method;
-  });
   let total = 0;
   form.querySelectorAll(".alloc-row").forEach((row) => {
     $(".swatch", row).dataset.line = lineOf($('[name="alloc-name"]', row).value);
@@ -1590,8 +1699,8 @@ function readParamsForm(form) {
   });
   for (const element of form.elements) {
     const name = element.name;
-    if (!name || name.startsWith("alloc-")) continue;
-    if (name === "excluded_tickers") {
+    if (!name || name.startsWith("alloc-") || name.startsWith("idea-") || ["note", "model", "budget"].includes(name)) continue;
+    if (name === "excluded_tickers" || name === "required_tickers") {
       settings[name] = [...new Set(splitTickers(element.value))];
     } else if (element.type === "checkbox") {
       settings[name] = element.checked;
@@ -1643,7 +1752,7 @@ function render() {
     }
     view.innerHTML = renderPlanView();
     document.title = plan ? `${STEP_LABEL[ui.step]} · Plan · Polena` : "Polena";
-    if (plan && ui.step === "parameters") syncParamsForm();
+    if (plan && ui.step === "limits") syncParamsForm();
     if (plan && ui.step === "research" && A().available && !A().catalog && !ui.skillsTried) loadSkills();
     const open = $("details[data-report][open]");
     if (open) loadReport(open.dataset.report);
@@ -1710,7 +1819,7 @@ function watch() {
       clearInterval(ui.pollTimer);
       render();
       if (agentDone) {
-        const kind = { etfs: ["Claude's ETFs", "are"], review: ["Claude's assessment", "is"] }[A().job.kind] || ["Claude's research", "is"];
+        const kind = { build: ["Claude's build", "is"] }[A().job.kind] || ["Claude's research", "is"];
         toast(A().job.status === "failed" ? `${kind[0]} did not finish. The reason is on the page.` : `${kind[0]} ${kind[1]} in.`);
       }
       if (jobDone) {
@@ -1814,24 +1923,19 @@ document.addEventListener("click", async (event) => {
     await ui.saving;
     if (await act(() => planApi("POST", "/research", { revise: true }), "Claude did not start."))
       toast("Claude is revising the ideas. You can leave this page; it keeps going.");
-  } else if (action === "etfs-next" || action === "etfs-refresh") {
+  } else if (action === "request-decide") {
     button.disabled = true;
-    await ui.saving;
-    const body = action === "etfs-refresh" ? { refresh: true } : {};
-    if (await act(() => planApi("POST", "/etfs", body), "Claude did not start.")) {
-      go(planUrl("etfs"));
-      if (agentBusy()) toast("Claude is choosing ETFs. You can leave this page; it keeps going.");
-    } else {
-      button.disabled = false;
-    }
-  } else if (action === "review-run") {
+    const decision = button.dataset.decision;
+    const ok = await act(() => planApi("PATCH", `/requests/${button.dataset.request}`, { decision }), "The decision was not saved.");
+    if (ok) toast(decision === "accepted" ? "Applied to your limits. Build again when you are ready." : "Rejected.");
+    else button.disabled = false;
+  } else if (action === "unveto") {
     button.disabled = true;
-    if (await act(() => planApi("POST", "/review"), "Claude did not start.")) {
-      const target = document.getElementById("review");
-      if (target) target.scrollIntoView({ block: "start" });
-    } else {
-      button.disabled = false;
-    }
+    if (await act(() => planApi("DELETE", `/vetoes/${encodeURIComponent(button.dataset.ticker)}`), "Not saved."))
+      toast(`${button.dataset.ticker} may be used again.`);
+  } else if (action === "final-run") {
+    button.disabled = true;
+    if (!(await act(() => planApi("POST", "/build/run"), "Claude's setup did not run."))) button.disabled = false;
   } else if (action === "discard") {
     ui.confirmDiscard = true;
     $("#tally").outerHTML = tally(S.session);
@@ -1844,7 +1948,7 @@ document.addEventListener("click", async (event) => {
     ui.confirmDiscard = false;
     const planId = S.session && S.session.plan;
     if (await act(() => api("DELETE", `/api/session`))) {
-      if (planId && P() && P().id === planId) go(planUrl("parameters"));
+      if (planId && P() && P().id === planId) go(planUrl("allocation"));
       else if (!planId) go("#plans");
     }
   } else if (action === "record") {
@@ -1929,13 +2033,6 @@ document.addEventListener("change", async (event) => {
     await saving(act(() => planApi("PATCH", `/ideas/${ideaId}`, { feedback: target.value }), "The note was not saved.", { quiet: true }));
   } else if (kind === "plan-feedback") {
     await saving(act(() => planApi("PUT", "/feedback", { feedback: target.value }), "The note was not saved.", { quiet: true }));
-  } else if (kind === "etf-choose") {
-    const etfs = P().etfs[ideaId] || [];
-    const chosen = etfs
-      .filter((e) => (e.ticker === target.dataset.ticker ? target.checked : e.chosen))
-      .map((e) => e.ticker);
-    const ok = await act(() => planApi("PATCH", `/etfs/${ideaId}`, { chosen }), `${target.dataset.ticker} was not saved.`);
-    if (!ok) target.checked = !target.checked;
   }
 });
 
@@ -2031,10 +2128,25 @@ document.addEventListener("mousedown", (event) => {
   addSkill(option.dataset.skill);
 });
 
+const buildBody = (form) => {
+  const values = Object.fromEntries(new FormData(form));
+  return { note: values.note || "", model: values.model, budget: parseFloat(values.budget) };
+};
+
+/* The limits form saves the owner's limits and each idea's bounds; with run, Claude builds next. */
 async function submitParams(form, run) {
   const error = $("#params-error");
   try {
-    S = await planApi("PUT", "/parameters", readParamsForm(form));
+    S = await planApi("PUT", "/limits", readParamsForm(form));
+    for (const row of form.querySelectorAll("tr[data-idea]")) {
+      const idea = ideaById(row.dataset.idea);
+      const min = parseFloat($('[name="idea-min"]', row).value) / 100;
+      const max = parseFloat($('[name="idea-max"]', row).value) / 100;
+      if (!(min >= 0) || !(max >= 0)) throw new Error(`${idea.title}: enter both limits as percentages.`);
+      if (Math.abs(min - idea.min) > 1e-9 || Math.abs(max - idea.max) > 1e-9) {
+        S = await planApi("PATCH", `/ideas/${idea.id}`, { min, max });
+      }
+    }
   } catch (failure) {
     error.textContent = failure.message;
     return;
@@ -2042,10 +2154,13 @@ async function submitParams(form, run) {
   error.textContent = "";
   if (!run) {
     render();
-    toast("Parameters saved.");
+    toast("Limits saved.");
     return;
   }
-  if (await act(() => planApi("POST", "/optimize"), "Saved, but the optimization did not start.")) go(planUrl("allocation"));
+  if (await act(() => planApi("POST", "/build", buildBody(form)), "Saved, but Claude did not start.")) {
+    go(planUrl("allocation"));
+    toast("Claude is building. You can leave this page; it keeps going.");
+  }
 }
 
 document.addEventListener("submit", async (event) => {
@@ -2069,14 +2184,15 @@ document.addEventListener("submit", async (event) => {
       window.scrollTo({ top: 0 });
       toast("Claude is researching. You can leave this page; it keeps going.");
     }
-  } else if (form.dataset.form === "bounds") {
-    const min = parseFloat(form.elements.min.value) / 100;
-    const max = parseFloat(form.elements.max.value) / 100;
-    if (!(min >= 0) || !(max >= 0)) {
-      toast("Enter both limits as percentages.");
-      return;
+  } else if (form.dataset.form === "build") {
+    if (await act(() => planApi("POST", "/build", buildBody(form)), "Claude did not start.")) {
+      window.scrollTo({ top: 0 });
+      toast("Claude is building. You can leave this page; it keeps going.");
     }
-    if (await act(() => planApi("PATCH", `/ideas/${form.dataset.idea}`, { min, max }), "Limits not saved.")) toast("Limits saved.");
+  } else if (form.dataset.form === "veto") {
+    const ticker = form.dataset.ticker;
+    if (await act(() => planApi("POST", "/vetoes", { ticker, note: form.elements.note.value }), `${ticker} was not vetoed.`))
+      toast(`${ticker} stays out of the next build.`);
   }
 });
 

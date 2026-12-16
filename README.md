@@ -90,40 +90,45 @@ you can close the page and resume the plan later from **Plans**.
 2. **Ideas.** Mark each idea selected, undecided or rejected and leave a note
    for Claude on any idea or on the whole list. *Revise the ideas with my
    notes* sends them back to Claude, which keeps your decisions on the ideas
-   that stay. *Next* asks Claude for ETFs.
-3. **ETFs.** While Claude works, the page shows its live log. For each
-   selected idea it proposes up to five US-listed ETFs with different
-   exposures, each with its reason. Every proposed ETF starts ticked: it is a
-   candidate, and the optimizer decides how much of each to hold, including
-   none. Untick the ones you do not want held. Polena adds fund facts (fee,
-   size, daily trading, history) and a score, and flags two ETFs of an idea
-   that move almost alike: above the duplicate cut-off (0.95) the optimizer
-   keeps only one of them. Set each idea's weight limits (for example at most
-   5% for a tilt). If you change your ideas or notes later, *Ask Claude
-   again* refreshes the list and keeps your ticks.
-4. **Parameters.** Holdings and cash, the target allocation, the strategy and
-   every optimization parameter the command line accepts. Each idea becomes a
-   **sleeve**; problems that would make the optimization impossible (an asset
-   class with no ETF, limits that cannot add up) are listed before you run it.
-5. **Allocation.** *Optimize* runs the engine on the ticked ETFs only: the
-   verdict (rebalance, hold or no recommendation), the proposed portfolio by
-   ETF and sleeve, risk and return against the current portfolio, and the
-   out-of-sample backtest. *Ask Claude to assess* gets a second opinion
-   before you trade: Claude reads the whole plan (research, ideas and notes,
-   ETFs with their facts, parameters) with this allocation, its risk figures
-   and backtest, and answers with a verdict (sound, worth adjusting,
-   rethink), what holds up, and concerns ranked by severity, each linking to
-   the step where you would change it. Nothing in the plan changes; a new
-   allocation marks the assessment as being of an earlier one.
-6. **Orders.** Buy and sell: tick each order once it is filled, correcting
+   that stay.
+3. **Limits.** What the portfolio may not do, all yours: holdings and cash,
+   the target allocation and its tolerance, each selected idea's minimum and
+   maximum weight (for example at most 5% for a tilt), the largest position,
+   the fewest and most positions, tickers to hold or never hold, trading
+   costs and tax, the rebalance schedule and triggers, and the history and
+   backtest settings. Limits that cannot work (minimums adding up to more
+   than the portfolio, too few positions for the cap) are listed and block
+   the build. *Save and ask Claude to build* starts the next step.
+4. **Allocation.** Claude builds the allocation inside your limits. It picks
+   US-listed ETFs for each idea (starting from what you hold), chooses the
+   objective (mean-variance, risk parity or minimum CVaR) and the estimates,
+   decides whether holdings that fit no idea are sold outright,
+   and calls Polena's optimizer as a tool, trial after trial: each trial
+   returns the weights, each position's share of the risk, which limits bind,
+   concentration, costs and, when asked, the backtest. Claude may tighten a
+   limit for a trial; Polena refuses a setup that loosens one. A problem it
+   sees is raised as a **concern** on the page at once, while it keeps
+   working. When your limits stand in the way (all the risk in one idea,
+   a cap that binds everywhere), it finishes with the best allocation inside
+   them and adds **requests**, each with the trial that shows why: change an
+   idea's bounds, the target mix or any other of your limits, add or drop an idea.
+   Accept or reject each; an accepted one changes your limits, and *Build
+   again* continues from where Claude stopped. Polena then runs the setup
+   Claude settled on, with the backtest, and shows Claude's verdict (sound,
+   worth adjusting, rethink), the allocation with its risk, return and
+   backtest, the ETFs with Claude's reasons and fund facts, what happens to
+   each holding, and every trial. *Veto* keeps an ETF out of the next build,
+   with your reason for Claude. Changing your limits afterwards marks the
+   build as out of date.
+5. **Orders.** Buy and sell: tick each order once it is filled, correcting
    shares or price if they differed, then *Record session*. Recording rewrites
    the portfolio file with the new holdings, cost basis and cash, and closes
    the plan.
 
 Editing an earlier step moves the plan back to it: later results stay visible
-but must be redone (for example, a changed note makes Claude's ETFs stale).
-*New plan from the latest research* starts a plan from the research of the
-last 15 days without running Claude again.
+but must be redone (for example, a changed note on an idea marks the build as
+out of date). *New plan from the latest research* starts a plan from the
+research of the last 15 days without running Claude again.
 
 ### Where things are saved
 
@@ -133,10 +138,10 @@ data/
 ├── polena_cache.json     # signals, fund facts, skill list: reused for 15 days
 └── plans/<date-time>/    # one folder per plan (--plans)
     ├── plan.json         # every step's choices and results
-    ├── etfs.json         # the ETF list the optimizer used
+    ├── etfs.json         # the ETF list of the final allocation
     ├── research/         # Claude's research run: context.json, report, notes, events.jsonl
-    ├── etfs/             # Claude's ETF run, same layout
-    └── review/           # Claude's assessment of the allocation, same layout
+    └── build/            # Claude's build: context.json, build.md, events.jsonl
+        └── trials/       # every setup Claude tried (<n>.json) and its ETFs (<n>-etfs.json)
 ```
 
 The `--etfs` file is not used by the plans; the command line keeps using it.
@@ -144,14 +149,20 @@ The `--etfs` file is not used by the plans; the command line keeps using it.
 ### Claude Code under the hood
 
 Polena calls the `claude` command line (Claude Code, signed in) headless, with
-three skills bundled in `robo_advisor/research/claude_plugin/`: `polena:ideas`
-for the research, `polena:etfs` for the ETFs and `polena:review` for the
-assessment of an allocation. Each run reads a context file Polena writes in
-the run's folder: the signals, the target allocation, the tickers you hold
-(no amounts), and your ideas, decisions and notes. The assessment also reads
-the allocation, with weights, trades and costs as fractions of the portfolio
-and its size only as a band ("under $25k"). Each answer is checked against a
-JSON schema.
+two skills bundled in `robo_advisor/research/claude_plugin/`: `polena:ideas`
+for the research and `polena:build` for the allocation. Each run reads a
+context file Polena writes in the run's folder: the signals, the target
+allocation, the tickers you hold, and your ideas, decisions and notes. The
+build also reads your limits and, when it continues, the last build with its
+trials and your answers to its requests. Holdings, trades and costs go as
+fractions of the portfolio, its size only as a band ("under $25k"), never in
+dollars. Each answer is checked against a JSON schema.
+
+During a build Polena serves four tools to Claude over MCP, at a URL with a
+one-time token on 127.0.0.1 that lives as long as the run: `fund_facts`,
+`optimize` (at most 40 trials and 8 backtests a build), `raise_concern` and
+`request_change`. Polena checks every setup against your limits before it
+runs; the final setup is checked again and run once more with the backtest.
 
 - Claude may search the web, start research subagents and write inside the
   run's folder. It cannot run commands or write anywhere else; anything else
@@ -178,7 +189,10 @@ A **sleeve** is a group of ETFs with a minimum and a maximum on their combined
 weight. Sleeves sit across asset classes, may overlap, and are enforced by
 every optimizer alongside the asset class targets. Two correlated ETFs in
 different sleeves are both kept. Within one sleeve, a near-duplicate is still
-dropped.
+dropped. A holding outside the universe that moves almost exactly like an ETF
+of a sleeve (above the duplicate cut-off, for example GLD next to GLDM) is the
+same position in another fund: it counts toward that sleeve's limits, and the
+run's warnings say so.
 
 ## Usage
 
@@ -247,7 +261,7 @@ dropped.
 | `--min-trade-value` | 100.0 | Minimum trade size ($) |
 | `--tax-rate` | 0.0 | Tax rate on realized capital gains, applied to each holding's gain over its cost basis. Use 0 for a tax-advantaged account |
 | `--cost-horizon-years` | 1.0 | Years over which one-off trading costs and taxes are spread when weighed against annual expected return. Longer horizons make trading cheaper relative to its benefit |
-| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they remain candidates and are sold only if it is worth the cost |
+| `--sell-outside-universe` | off | Sell holdings that are not in the ETF universe. By default they are kept or reduced, never added to, and sold only if it is worth the cost |
 
 Mean-Variance and Minimum CVaR start from the current portfolio: the spread on every trade and the tax on selling a holding at a gain are subtracted from the objective, so a trade happens only when its benefit exceeds its cost. Risk Parity has no return objective to weigh costs against and ignores them. A holding with too little history to optimize is left untouched.
 

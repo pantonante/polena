@@ -286,7 +286,8 @@ class BaseOptimizer(ABC):
         lower = np.array(
             [required_floor if t in constraints.required_tickers else 0.0 for t in tickers]
         )
-        upper = np.full(n_assets, max_weight)
+        upper = np.array([min(max_weight, constraints.max_weights.get(t, max_weight)) for t in tickers])
+        lower = np.minimum(lower, upper)  # a capped required ticker keeps what its cap allows
 
         asset_classes = list(constraints.asset_class_targets.keys())
         class_matrix = self._build_asset_class_matrix(
@@ -400,6 +401,9 @@ class BaseOptimizer(ABC):
         """Explain why the constraints cannot be met, or return None."""
         n_assets = problem.n_assets
         cap = float(problem.upper.max())
+        cap_all = constraints.get_position_bounds()[1]
+        if constraints.min_positions > 1:
+            cap_all = min(cap_all, 0.999 / (constraints.min_positions - 1))
 
         if n_assets < constraints.min_positions:
             return (
@@ -414,6 +418,15 @@ class BaseOptimizer(ABC):
         if problem.lower.sum() > 1.0 + 1e-9:
             return "The minimum weights of the required tickers exceed 100%."
 
+        def own_caps(members: np.ndarray) -> str:
+            # Tickers with a cap of their own, below the general one.
+            named = [
+                f"{t} at {problem.upper[j]:.1%}"
+                for j, t in enumerate(problem.tickers)
+                if members[j] and t in constraints.max_weights and problem.upper[j] < cap_all - 1e-9
+            ]
+            return f" ({', '.join(named)})" if named else ""
+
         for i, asset_class in enumerate(problem.asset_classes):
             members = problem.class_matrix[i] > 0
             capacity = float(problem.upper[members].sum())
@@ -421,7 +434,7 @@ class BaseOptimizer(ABC):
                 return (
                     f"Asset class '{asset_class}' needs at least "
                     f"{problem.class_lower[i]:.1%} but its {int(members.sum())} "
-                    f"ETFs capped at {cap:.1%} each can hold at most "
+                    f"ETFs capped at {cap_all:.1%} each{own_caps(members)} can hold at most "
                     f"{capacity:.1%}. Add ETFs in that class, raise "
                     "--max-position-weight or widen --allocation-tolerance."
                 )
@@ -444,8 +457,8 @@ class BaseOptimizer(ABC):
                     )
                 return (
                     f"Sleeve '{sleeve}' needs at least {problem.sleeve_lower[i]:.1%} "
-                    f"but its {int(members.sum())} usable ETFs capped at {cap:.1%} "
-                    f"each can hold at most {capacity:.1%}. Add ETFs to the sleeve, "
+                    f"but its {int(members.sum())} usable ETFs capped at {cap_all:.1%} "
+                    f"each{own_caps(members)} can hold at most {capacity:.1%}. Add ETFs to the sleeve, "
                     "lower its minimum or raise the largest position."
                 )
             floor = float(problem.lower[members].sum())

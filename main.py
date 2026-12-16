@@ -236,7 +236,8 @@ Examples:
         action="store_true",
         help=(
             "Sell holdings that are not in the ETF universe; by default they "
-            "remain candidates and are sold only if it is worth the cost"
+            "are kept or reduced, never added to, and sold only if it is "
+            "worth the cost"
         ),
     )
 

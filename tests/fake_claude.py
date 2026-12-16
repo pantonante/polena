@@ -2,8 +2,9 @@
 
 Behaves like ``claude -p --output-format stream-json``: reads context.json
 from the working folder, writes a report, streams a few events and ends with
-a result. The prompt names the skill (ideas, ETFs or review). FAKE_CLAUDE_MODE picks
-the ending: ok, budget, slow or crash.
+a result. The prompt names the skill (ideas or build). FAKE_CLAUDE_MODE picks
+the ending: ok, budget, slow or crash. For a build, FAKE_CLAUDE_SETUP=loose
+answers with a setup that loosens the owner's largest position.
 """
 
 import json
@@ -23,7 +24,7 @@ mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
 if args[:2] == ["-p", "ok"]:  # Polena asking which skills are installed
     plugin = args[args.index("--plugin-dir") + 1]
     emit({"type": "system", "subtype": "init", "apiKeySource": "none",
-          "skills": ["deep-research", "polena:ideas", "polena:etfs", "theme-factory", "macro-regime-detector", "loop"],
+          "skills": ["deep-research", "polena:ideas", "polena:build", "theme-factory", "macro-regime-detector", "loop"],
           "plugins": [{"name": "polena", "path": plugin}]})
     time.sleep(30)  # Polena stops it here, before any model call
     sys.exit(0)
@@ -71,39 +72,35 @@ if prompt.startswith("/polena:ideas"):
                       "risks": "Rates.", "confidence": "low"})
     output = {"summary": f"Focus was: {context['focus'] or 'none'}.", "report": "reports/Polena ideas.md",
               "ideas": ideas}
-elif prompt.startswith("/polena:review"):
-    Path("review.md").write_text(f"# Review\n\nSize: {context['portfolio_size']}.\n")
-    trades = context["allocation"]["trades"]
+elif prompt.startswith("/polena:build"):
+    Path("build.md").write_text("# Build\n\n| Trial | Change |\n|---|---|\n| 1 | start |\n")
+    picks = {
+        "Global stocks": [("EQ1", "equity"), ("EQ2", "equity"), ("EQ3", "equity"), ("EQ4", "equity")],
+        "Quality bonds": [("BD1", "bond"), ("BD2", "bond")],
+        "Gold hedge": [("GOLD", "commodity")],
+    }
+    vetoed = {v["ticker"] for v in context["limits"]["vetoed"]}
+    etfs = [{"ticker": t, "idea": i["id"], "asset_class": c} for i in context["ideas"] for t, c in picks.get(i["title"], [])
+            if t not in vetoed]
+    if os.environ.get("FAKE_CLAUDE_SETUP") == "loose":  # a setup that loosens the owner's largest position
+        tighter = {"max_position_weight": 0.9}
+    else:
+        tighter = {"max_position_weight": round(context["limits"]["max_position_weight"] - 0.05, 4)}
     output = {
+        "setup": {"etfs": etfs, "objective": {"method": "risk_parity"}, "estimates": {"lookback_years": 3}, "tighter": tighter},
+        "trial": 3,
+        "summary": f"Built from {len(context['ideas'])} ideas; previous: {bool(context['previous'])}; note: {context['owner_note'] or 'none'}.",
+        "objective_why": "Risk parity: the return estimates are weak.",
         "verdict": "adjust",
-        "summary": f"Read {len(trades)} trades for a portfolio {context['portfolio_size']}.",
-        "strengths": ["Costs are low.", ""],
-        "concerns": [
-            {"title": "Small", "detail": "Minor.", "severity": "low", "step": "none"},
-            {"title": "One ETF carries the core", "detail": "Most of the core sits in one fund.",
-             "suggestion": "Tick more core ETFs.", "severity": "high", "step": "etfs"},
-            {"title": "Odd", "detail": "Unknown labels.", "severity": "extreme", "step": "elsewhere"},
-        ],
-        "report": "review.md",
+        "strengths": ["Spread across 7 ETFs.", ""],
+        "etfs": [{"ticker": e["ticker"], "name": f"{e['ticker']} fund", "why": f"{e['ticker']} adds breadth."} for e in etfs]
+        + [{"ticker": "NOTINSETUP", "why": "x"}],
+        "holdings": [{"ticker": h["ticker"], "note": "Kept in the core."} for h in context["portfolio"]["held"]]
+        + [{"ticker": "NOTHELD", "note": "x"}],
+        "report": "build.md",
     }
 else:
-    picks = {
-        "Global stocks": [("EQ1", "primary"), ("EQ2", "alternative"), ("EQ3", "alternative"), ("EQ4", "alternative")],
-        "Quality bonds": [("BD1", "primary"), ("BD2", "alternative")],
-        "Gold hedge": [("GOLD", "primary")],
-        "Small value": [("EQ5", "primary")],
-    }
-    classes = {"EQ": "equity", "BD": "bond", "GO": "commodity"}
-    output = {
-        "summary": "Cheap and broad.",
-        "ideas": [
-            {"id": idea["id"], "note": f"Feedback seen: {idea['feedback']}" if idea["feedback"] else "",
-             "etfs": [{"ticker": t, "name": f"{t} fund", "asset_class": classes[t[:2]],
-                       "why": f"{t} fits {idea['title']}.", "role": role}
-                      for t, role in picks.get(idea["title"], [])]}
-            for idea in context["ideas"]
-        ] + [{"id": "made-up", "etfs": [{"ticker": "X", "name": "x", "asset_class": "equity", "why": "", "role": "primary"}]}],
-    }
+    raise SystemExit(f'unknown prompt {prompt}')
 
 emit({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 4.2, "duration_ms": 61000,
       "structured_output": output})
