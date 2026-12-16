@@ -6,17 +6,18 @@ Polena calls the ``claude`` command line with skills bundled in
 - ``polena:ideas`` reads Polena's signals and the owner's context, runs the
   ``deep-research`` skill and any skills the owner picked, and answers with
   core and tilt ideas matching ``IDEAS_SCHEMA``.
-- ``polena:etfs`` takes the ideas the owner selected, with the owner's
-  feedback, and proposes ETFs for each, with the reason for each one,
-  matching ``ETFS_SCHEMA``.
-- ``polena:review`` reads the optimized allocation with everything behind
-  it (ideas, ETFs, parameters, risk figures and the backtest) and assesses
-  it, matching ``REVIEW_SCHEMA``.
+- ``polena:build`` takes the ideas and limits the owner set and builds the
+  allocation: it picks ETFs for each idea, chooses the objective, and runs
+  Polena's optimizer through the tools Polena serves over MCP while the
+  run lasts (see ``robo_advisor.web.build``), trial after trial. It raises
+  concerns as it finds them and asks for limit changes it cannot make
+  itself, then answers with its setup, matching ``BUILD_SCHEMA``.
 
-Claude runs in its own folder with only the tools research needs. It may
-search and read the web, start research subagents and write inside that
-folder; it cannot run commands or write anywhere else. Every event it
-streams is kept in ``events.jsonl`` next to the report.
+Claude runs in its own folder with only the tools its skill needs. It may
+search and read the web, start research subagents, write inside that
+folder and call Polena's own tools; it cannot run commands or write
+anywhere else. Every event it streams is kept in ``events.jsonl`` next to
+the report.
 """
 
 import json
@@ -31,8 +32,8 @@ from urllib.parse import urlparse
 
 PLUGIN_DIR = Path(__file__).parent / "claude_plugin"
 SKILL = "polena:ideas"
-ETF_SKILL = "polena:etfs"
-REVIEW_SKILL = "polena:review"
+BUILD_SKILL = "polena:build"
+MCP_SERVER = "polena"
 DEFAULT_BUDGET_USD = 10.0
 MAX_BUDGET_USD = 100.0
 TIME_LIMIT_SECONDS = 90 * 60
@@ -96,45 +97,78 @@ IDEAS_SCHEMA: dict[str, Any] = {
     },
 }
 
-ETFS_SCHEMA: dict[str, Any] = {
+VERDICTS = ("sound", "adjust", "rethink")
+SEVERITIES = ("low", "medium", "high")
+METHODS = ("mean_variance", "risk_parity", "min_cvar")
+
+# The setup of one optimization: Claude sends it to the optimize tool for
+# each trial and returns the one it settles on. Owner's limits may only be
+# tightened here; the server refuses a setup that loosens one.
+SETUP_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["summary", "ideas", "holdings"],
+    "required": ["etfs", "objective"],
     "properties": {
-        "summary": {"type": "string"},
-        "holdings": {
+        "etfs": {
             "type": "array",
+            "minItems": 1,
+            "maxItems": 40,
+            "description": "Every candidate ETF, each under the id of the selected idea it expresses. "
+            "The optimizer decides how much of each to hold, including none.",
             "items": {
                 "type": "object",
-                "required": ["ticker", "idea", "note"],
+                "required": ["ticker", "idea", "asset_class"],
                 "properties": {
                     "ticker": {"type": "string"},
-                    "idea": {"type": "string"},
-                    "note": {"type": "string", "maxLength": 400},
+                    "idea": {"type": "string", "description": "The id of a selected idea."},
+                    "asset_class": {"enum": list(ASSET_CLASSES)},
                 },
             },
         },
-        "ideas": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["id", "etfs"],
-                "properties": {
-                    "id": {"type": "string"},
-                    "note": {"type": "string", "maxLength": 800},
-                    "etfs": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 5,
-                        "items": {
-                            "type": "object",
-                            "required": ["ticker", "name", "asset_class", "why", "role"],
-                            "properties": {
-                                "ticker": {"type": "string"},
-                                "name": {"type": "string", "maxLength": 120},
-                                "asset_class": {"enum": list(ASSET_CLASSES)},
-                                "why": {"type": "string", "maxLength": 800},
-                                "role": {"enum": ["primary", "alternative"]},
-                            },
+        "objective": {
+            "type": "object",
+            "required": ["method"],
+            "properties": {
+                "method": {"enum": list(METHODS)},
+                "mvo_mode": {"enum": ["max_sharpe", "risk_aversion"]},
+                "risk_aversion": {"type": "number", "minimum": 0.01, "maximum": 100},
+                "target_volatility": {"type": ["number", "null"], "minimum": 0.001, "maximum": 1},
+                "cvar_confidence": {"type": "number", "minimum": 0.5, "maximum": 0.999},
+                "min_expected_return": {"type": "number", "minimum": 0, "maximum": 1},
+                "cvar_min_tail_obs": {"type": "integer", "minimum": 1, "maximum": 1000},
+            },
+        },
+        "estimates": {
+            "type": "object",
+            "properties": {
+                "lookback_years": {"type": "integer", "minimum": 1, "maximum": 20},
+                "return_estimator": {"enum": ["shrunk", "historical"]},
+                "shrink_covariance": {"type": "boolean"},
+                "prior_sharpe": {"type": "number", "minimum": 0, "maximum": 3},
+                "prior_years": {"type": "number", "minimum": 0, "maximum": 200},
+                "max_correlation": {"type": "number", "minimum": 0.1, "maximum": 1},
+            },
+        },
+        "sell_outside_ideas": {
+            "type": "boolean",
+            "description": "Sell every holding that is under no idea. False (the default): such holdings may "
+            "be kept or reduced, never added to, and are sold only when that pays for its cost and tax.",
+        },
+        "tighter": {
+            "type": "object",
+            "description": "Limits tighter than the owner's. Never looser.",
+            "properties": {
+                "max_position_weight": {"type": "number", "minimum": 0.01, "maximum": 1},
+                "min_position_weight": {"type": "number", "minimum": 0, "maximum": 1},
+                "min_positions": {"type": "integer", "minimum": 1, "maximum": 200},
+                "max_positions": {"type": "integer", "minimum": 1, "maximum": 200},
+                "ideas": {
+                    "type": "object",
+                    "description": "By idea id: a narrower min and max for the idea's combined weight.",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "min": {"type": "number", "minimum": 0, "maximum": 1},
+                            "max": {"type": "number", "minimum": 0, "maximum": 1},
                         },
                     },
                 },
@@ -143,49 +177,57 @@ ETFS_SCHEMA: dict[str, Any] = {
     },
 }
 
-VERDICTS = ("sound", "adjust", "rethink")
-SEVERITIES = ("low", "medium", "high")
-REVIEW_STEPS = ("ideas", "etfs", "parameters", "none")
-
-REVIEW_SCHEMA: dict[str, Any] = {
+BUILD_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "required": ["verdict", "summary", "strengths", "concerns"],
+    "required": ["setup", "summary", "objective_why", "verdict", "strengths", "etfs", "holdings"],
     "properties": {
-        "verdict": {"enum": list(VERDICTS)},
+        "setup": SETUP_SCHEMA,
+        "trial": {"type": "integer", "description": "The trial this setup was tried in."},
         "summary": {"type": "string", "maxLength": 1500},
+        "objective_why": {"type": "string", "maxLength": 800},
+        "verdict": {"enum": list(VERDICTS)},
         "strengths": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 400}},
-        "concerns": {
+        "etfs": {
             "type": "array",
-            "maxItems": 8,
             "items": {
                 "type": "object",
-                "required": ["title", "detail", "severity", "step"],
+                "required": ["ticker", "why"],
                 "properties": {
-                    "title": {"type": "string", "maxLength": 120},
-                    "detail": {"type": "string", "maxLength": 1000},
-                    "suggestion": {"type": "string", "maxLength": 600},
-                    "severity": {"enum": list(SEVERITIES)},
-                    "step": {"enum": list(REVIEW_STEPS)},
+                    "ticker": {"type": "string"},
+                    "name": {"type": "string", "maxLength": 120},
+                    "why": {"type": "string", "maxLength": 800},
                 },
+            },
+        },
+        "holdings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["ticker", "note"],
+                "properties": {"ticker": {"type": "string"}, "note": {"type": "string", "maxLength": 400}},
             },
         },
         "report": {"type": "string"},
     },
 }
 
-SCHEMAS = {SKILL: IDEAS_SCHEMA, ETF_SKILL: ETFS_SCHEMA, REVIEW_SKILL: REVIEW_SCHEMA}
+SCHEMAS = {SKILL: IDEAS_SCHEMA, BUILD_SKILL: BUILD_SCHEMA}
 
 
-def build_command(claude: list[str], budget_usd: float, model: str = "", skill: str = SKILL) -> list[str]:
+def build_command(
+    claude: list[str], budget_usd: float, model: str = "", skill: str = SKILL, mcp_url: str | None = None
+) -> list[str]:
     """The command line for one run of a bundled skill.
 
     Args:
         claude: The program to call, e.g. ``["claude"]``.
         budget_usd: Spending cap for the run, as Claude Code counts it.
         model: A model alias, or "" for Claude Code's default.
-        skill: ``SKILL`` for ideas, ``ETF_SKILL`` for ETFs or
-            ``REVIEW_SKILL`` for the assessment.
+        skill: ``SKILL`` for ideas or ``BUILD_SKILL`` for the allocation.
+        mcp_url: Address of Polena's tools for this run, if it has any.
+            They are the only MCP server the run sees.
     """
+    allowed = [*ALLOWED, f"mcp__{MCP_SERVER}"] if mcp_url else ALLOWED
     command = [
         *claude,
         "-p",
@@ -196,11 +238,17 @@ def build_command(claude: list[str], budget_usd: float, model: str = "", skill: 
         "--max-budget-usd", f"{budget_usd:.2f}",
         "--permission-mode", "dontAsk",
         "--tools", ",".join(TOOLS),
-        "--allowedTools", *ALLOWED,
+        "--allowedTools", *allowed,
         "--plugin-dir", str(PLUGIN_DIR),
         "--strict-mcp-config",
         "--no-session-persistence",
+        # Readable summaries of Claude's thinking, streamed as it thinks, for the live log.
+        "--settings", json.dumps({"showThinkingSummaries": True}),
+        "--include-partial-messages",
     ]
+    if mcp_url:
+        config = {"mcpServers": {MCP_SERVER: {"type": "http", "url": mcp_url}}}
+        command += ["--mcp-config", json.dumps(config)]
     if model:
         command += ["--model", model]
     return command
@@ -225,48 +273,215 @@ def describe_tool(name: str, payload: dict[str, Any]) -> tuple[str | None, str |
     if name in ("Write", "Edit"):
         return f"Writing {Path(str(payload.get('file_path', ''))).name or 'notes'}", None
     if name == "StructuredOutput":
-        return "Writing up the ideas", None
+        return "Writing up the answer", None
+    if name == "Read":
+        return f"Reading {Path(str(payload.get('file_path', ''))).name or 'a file'}", None
+    if name in ("Glob", "Grep"):
+        return f"Looking through files for {_short(str(payload.get('pattern', '')), 60)}", None
+    if name.startswith(f"mcp__{MCP_SERVER}__"):
+        tool = name.removeprefix(f"mcp__{MCP_SERVER}__")
+        if tool == "optimize":
+            method = (payload.get("objective") or {}).get("method", "")
+            what = payload.get("note") or f"{method.replace('_', ' ')} with {len(payload.get('etfs') or [])} ETFs"
+            return f"Trial: {_short(what)}", "trials"
+        if tool == "fund_facts":
+            return f"Checking {_short(', '.join(str(t) for t in payload.get('tickers') or []), 60)}", None
+        if tool == "raise_concern":
+            return f"Concern: {_short(payload.get('title', ''))}", None
+        if tool == "request_change":
+            return f"Asks you: {_short(payload.get('reason', ''))}", None
     return None, None
 
 
-class Progress:
-    """What a running research run has done so far, for the page."""
+def _result_text(content: Any) -> str:
+    """A tool result's text, whether it came as a string or as content blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+    return ""
 
-    KEEP = 40
+
+def _tail(text: str, limit: int) -> str:
+    """The end of text, from a word boundary: what Claude is thinking right now."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[-limit:]
+    return "…" + cut[cut.find(" ") + 1:] if " " in cut else "…" + cut
+
+
+def _pct(value: Any) -> str:
+    return f"{value * 100:.1f}%" if isinstance(value, (int, float)) else "n/a"
+
+
+def describe_result(name: str, payload: dict[str, Any], text: str, is_error: bool) -> str | None:
+    """A line for what a tool gave back, when it says something worth seeing."""
+    if name == f"mcp__{MCP_SERVER}__optimize":
+        if text.startswith("Refused"):
+            first = next((line.lstrip("- ").strip() for line in text.splitlines()[1:] if line.strip()), text)
+            return f"Polena refused the setup: {_short(first, 160)}"
+        try:
+            trial = json.loads(text)
+        except json.JSONDecodeError:
+            return _short(text, 160) if is_error else None
+        if not isinstance(trial, dict):
+            return None
+        n = trial.get("trial", "?")
+        if not trial.get("solved"):
+            return f"Trial {n}: no portfolio. {_short(str(trial.get('message') or ''), 140)}"
+        expected = trial.get("expected") or {}
+        concentration = trial.get("concentration") or {}
+        parts = [
+            f"Sharpe {expected['sharpe']:.2f}" if isinstance(expected.get("sharpe"), (int, float)) else "",
+            f"volatility {_pct(expected.get('volatility'))}" if expected.get("volatility") is not None else "",
+            f"largest {_pct(concentration.get('largest'))}" if concentration.get("largest") is not None else "",
+            f"{concentration['effective_positions']:.1f} effective positions" if isinstance(concentration.get("effective_positions"), (int, float)) else "",
+        ]
+        binds = [i.get("name") or i.get("title") for i in trial.get("ideas") or [] if isinstance(i, dict) and i.get("binds")]
+        line = f"Trial {n}: " + ", ".join(p for p in parts if p)
+        return line + (f"; at its limit: {_short(', '.join(str(b) for b in binds), 80)}" if binds else "")
+    if is_error:
+        return f"{name.removeprefix(f'mcp__{MCP_SERVER}__')} failed: {_short(text, 160)}"
+    return None
+
+
+class Progress:
+    """What a running Claude run has done so far, and what it is doing now, for the page."""
+
+    KEEP = 120
 
     def __init__(self) -> None:
         self.activity: list[dict[str, Any]] = []
-        self.counts = {"researchers": 0, "searches": 0, "pages": 0, "skills": 0}
+        self.counts = {"researchers": 0, "searches": 0, "pages": 0, "skills": 0, "trials": 0}
         self.skills: list[str] = []
         self.model: str | None = None
+        self.now = "Starting Claude Code"  # what Claude is doing at this moment
+        self.thinking = 0  # estimated tokens of the thinking under way
+        self.thought = 0  # estimated thinking tokens over the whole run
+        self.todos: list[dict[str, str]] = []
+        self.calls: dict[str, tuple[str, dict[str, Any], str]] = {}  # tool_use id: name, input, line
+        self.live = ""  # the thinking being streamed, as far as it has come
 
     def add(self, text: str, counter: str | None, kind: str = "tool") -> None:
         if counter:
             self.counts[counter] += 1
         self.activity = (self.activity + [{"at": time.time(), "text": text, "kind": kind}])[-self.KEEP:]
 
+    def _done_thinking(self, summary: str = "") -> None:
+        summary = " ".join(summary.split())
+        if summary:
+            self.add(summary if len(summary) <= 700 else summary[:699] + "…", None, "thinking")
+        elif self.thinking >= 200:  # short pauses are not worth a line
+            self.add(f"Thought it over (about {self.thinking:,} tokens)", None, "thinking")
+        self.thinking = 0
+        self.live = ""
+
+    def _stream(self, event: dict[str, Any]) -> None:
+        """A piece of a message as it is written: only Claude's own thinking is followed."""
+        if event.get("parent_tool_use_id"):
+            return
+        inner = event.get("event") or {}
+        if inner.get("type") == "content_block_start" and (inner.get("content_block") or {}).get("type") == "thinking":
+            self.live = ""
+            self.now = "Thinking"
+        delta = inner.get("delta") or {}
+        if delta.get("type") == "thinking_delta":
+            self.live = (self.live + delta.get("thinking", ""))[-4000:]
+            self.now = "Thinking: " + _tail(self.live, 220)
+
     def read(self, event: dict[str, Any]) -> None:
         """Take in one streamed event."""
-        if event.get("type") == "system" and event.get("subtype") == "init":
+        kind = event.get("type")
+        if kind == "stream_event":
+            self._stream(event)
+            return
+        if kind == "system" and event.get("subtype") == "init":
             self.skills = list(event.get("skills") or [])
             self.model = event.get("model")
-            self.add("Claude Code started", None)
+            servers = [s.get("name") for s in event.get("mcp_servers") or [] if s.get("status") != "connected"]
+            self.add(f"Claude Code started{f' with {self.model}' if self.model else ''}", None)
+            if servers:
+                self.add(f"Could not reach {', '.join(str(s) for s in servers)}", None, "warning")
+            self.now = "Reading the context"
             return
-        if event.get("type") != "assistant":
+        if kind == "system" and event.get("subtype") == "thinking_tokens":
+            delta = event.get("estimated_tokens_delta") or 0
+            self.thinking += delta
+            self.thought += delta
+            if not self.live:
+                self.now = f"Thinking (about {self.thinking:,} tokens so far)"
             return
+        if kind == "rate_limit_event":
+            info = event.get("rate_limit_info") or {}
+            if info.get("status") not in (None, "allowed", "allowed_warning"):
+                self.add("Waiting on a usage limit", None, "warning")
+            return
+        if kind == "user":
+            content = (event.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                name, payload, line = self.calls.pop(block.get("tool_use_id", ""), ("", {}, ""))
+                said = describe_result(name, payload, _result_text(block.get("content")), bool(block.get("is_error")))
+                if said:
+                    self.add(said, None, "result")
+                if not event.get("parent_tool_use_id"):
+                    self.now = "Reading the result" if name else self.now
+            return
+        if kind == "result":
+            self._done_thinking()
+            self.now = "Finished"
+            return
+        if kind != "assistant":
+            return
+        nested = bool(event.get("parent_tool_use_id"))
         for block in (event.get("message") or {}).get("content") or []:
-            if block.get("type") == "text" and not event.get("parent_tool_use_id"):
-                # What Claude itself says between steps, first lines only.
+            if block.get("type") == "thinking":
+                if not nested:
+                    self._done_thinking(block.get("thinking") or self.live)
+                continue
+            if not nested:
+                self._done_thinking()
+            if block.get("type") == "text" and not nested:
+                # What Claude itself says between steps.
                 said = " ".join((block.get("text") or "").split())
                 if said:
-                    self.add(said if len(said) <= 300 else said[:299] + "…", None, "text")
+                    self.add(said if len(said) <= 400 else said[:399] + "…", None, "text")
+                    self.now = "Writing"
             elif block.get("type") == "tool_use":
-                text, counter = describe_tool(block.get("name", ""), block.get("input") or {})
+                name, payload = block.get("name", ""), block.get("input") or {}
+                if name == "TodoWrite":
+                    self._read_todos(payload)
+                    continue
+                text, counter = describe_tool(name, payload)
                 if text:
                     self.add(text, counter)
+                    if not nested:
+                        self.now = text
+                self.calls[block.get("id", "")] = (name, payload, text or "")
+
+    def _read_todos(self, payload: dict[str, Any]) -> None:
+        todos = [t for t in payload.get("todos") or [] if isinstance(t, dict)]
+        before = {t.get("content"): t.get("status") for t in self.todos}
+        self.todos = [{"content": str(t.get("content", "")), "status": str(t.get("status", ""))} for t in todos]
+        if not before and self.todos:
+            self.add(f"{_short('; '.join(t['content'] for t in self.todos), 300)}", None, "plan")
+        for t in self.todos:
+            if t["status"] == "in_progress" and before.get(t["content"]) != "in_progress":
+                self.add(f"Working on: {_short(t['content'], 160)}", None, "plan")
+                self.now = _short(t["content"], 120)
 
     def snapshot(self) -> dict[str, Any]:
-        return {"activity": list(self.activity), "counts": dict(self.counts), "model": self.model}
+        return {
+            "activity": list(self.activity),
+            "counts": dict(self.counts),
+            "model": self.model,
+            "now": self.now,
+            "thought_tokens": self.thought,
+            "thinking": _tail(self.live, 600) if self.live else "",
+            "todos": list(self.todos),
+        }
 
 
 class ResearchFailed(RuntimeError):
@@ -321,11 +536,13 @@ def run_claude(
         result: dict[str, Any] | None = None
         assert process.stdout is not None
         for line in process.stdout:
-            events.write(line)
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                events.write(line)
                 continue
+            if event.get("type") != "stream_event":  # the pieces add up to the messages written anyway
+                events.write(line)
             progress.read(event)
             if event.get("type") == "result":
                 result = event
@@ -375,7 +592,7 @@ def find_report(folder: Path, claimed: str | None) -> Path | None:
 
 # ---------- Installed skills ----------
 
-ALWAYS_USED = ("deep-research", SKILL, ETF_SKILL)
+ALWAYS_USED = ("deep-research", SKILL, BUILD_SKILL)
 # Words that mark a skill as about markets. Whole words only: "theme" or
 # "financial" alone also describe styling and payment skills.
 RELEVANT = re.compile(
@@ -492,7 +709,7 @@ def list_skills(claude: list[str], timeout: float = 30) -> dict[str, Any]:
     descriptions = skill_descriptions(init.get("plugins") or [])
     skills = []
     for name in dict.fromkeys(init.get("skills") or []):
-        if name in (SKILL, ETF_SKILL, REVIEW_SKILL):  # Polena's own, never picked by the owner
+        if name in (SKILL, BUILD_SKILL):  # Polena's own, never picked by the owner
             continue
         description = descriptions.get(name) or descriptions.get(name.split(":")[-1], "")
         skills.append({

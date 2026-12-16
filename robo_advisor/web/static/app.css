@@ -1405,7 +1405,7 @@ legend + * {
   margin: var(--gap-3) 0 0;
   padding: 0;
   list-style: none;
-  max-width: 68ch;
+  max-width: 80ch;
   border-left: 4px solid var(--ink);
 }
 
@@ -2173,4 +2173,211 @@ legend + * {
 .held-list .why {
   margin-top: var(--gap-1);
   color: var(--ink-soft);
+}
+
+/* Limits: each idea's bounds */
+
+.bounds-table {
+  max-width: 40rem;
+}
+
+.bounds-table .num {
+  width: 8.5rem;
+}
+
+.bounds-table input[type="number"] {
+  width: 4.5rem;
+  text-align: right;
+}
+
+.build-fields {
+  margin-top: var(--gap-4);
+}
+
+/* Claude's build */
+
+.setup-line {
+  max-width: 72ch;
+}
+
+.concerns-block,
+.requests-block {
+  margin-top: var(--gap-6);
+}
+
+#agent-live .concerns-block,
+#agent-live .requests-block {
+  margin-bottom: var(--gap-6);
+}
+
+.requests {
+  max-width: 72ch;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--rule-soft);
+}
+
+.request {
+  padding: var(--gap-3) var(--gap-4);
+  border-bottom: 1px solid var(--rule-soft);
+}
+
+.request--open {
+  background: var(--ground);
+}
+
+.request > * + * {
+  margin-top: var(--gap-1);
+}
+
+.request .actions {
+  margin-top: var(--gap-3);
+}
+
+.request-decision {
+  font-size: var(--text-s);
+  font-weight: 600;
+}
+
+.request--rejected .request-head {
+  color: var(--ink-soft);
+}
+
+.etf--plain {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.etf-head .tag-note + .tag-note,
+.etf-head .tag-held + .tag-note {
+  margin-left: var(--gap-2);
+}
+
+.etf-weight {
+  float: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.veto {
+  margin-top: var(--gap-2);
+  font-size: var(--text-s);
+}
+
+.veto summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+}
+
+.veto summary:hover {
+  text-decoration: underline;
+}
+
+.veto-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-2) var(--gap-3);
+  margin-top: var(--gap-2);
+}
+
+.veto-form input[type="text"] {
+  flex: 1 1 18rem;
+  max-width: 30rem;
+}
+
+.trials td:nth-child(2) {
+  min-width: 14rem;
+}
+
+.trial--chosen {
+  background: var(--ground);
+  font-weight: 600;
+}
+
+.trial--failed td,
+.trial--failed th {
+  color: var(--ink-soft);
+}
+
+#agent-live .trials {
+  margin-top: var(--gap-6);
+}
+
+/* Claude's live status */
+
+#agent-live .stage strong {
+  font-weight: 700;
+}
+
+.stage-facts {
+  display: block;
+  margin-top: var(--gap-1);
+  font-size: var(--text-s);
+  color: var(--ink-soft);
+  font-weight: 400;
+}
+
+.thinking-live {
+  max-width: 72ch;
+  margin: var(--gap-3) 0 0;
+  padding: var(--gap-2) var(--gap-4);
+  border-left: 4px solid var(--rule);
+  background: var(--ground);
+  font-size: var(--text-s);
+  font-style: italic;
+  color: var(--ink-soft);
+}
+
+.todos {
+  max-width: 72ch;
+  margin: var(--gap-4) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-s);
+}
+
+.todos li {
+  padding: 2px 0;
+  color: var(--ink-soft);
+}
+
+.todos .todo--in_progress {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.todos .todo--completed {
+  text-decoration: line-through;
+  text-decoration-color: var(--rule);
+}
+
+.activity li {
+  display: grid;
+  grid-template-columns: 4.5rem minmax(0, 1fr);
+  gap: var(--gap-2);
+}
+
+.activity li:first-child {
+  font-weight: 400;
+}
+
+.activity time {
+  color: var(--ink-soft);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity .log--text,
+.activity .log--result,
+.activity .log--plan {
+  color: var(--ink);
+}
+
+.activity .log--thinking span {
+  font-style: italic;
+}
+
+.activity .log--warning {
+  color: var(--band);
 }

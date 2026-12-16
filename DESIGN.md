@@ -187,7 +187,7 @@ A signage palette: one enamel red, a warm near-black, a greenish panel grey, whi
 - **Band White** (`band-ink`, #ffffff): all text and the current-page bar inside the band, and the label of the primary button.
 
 ### Secondary
-The line colours. Each asset class owns one and keeps it in allocation strips, table swatches and the allocation rows of the Parameters step.
+The line colours. Each asset class owns one and keeps it in allocation strips, table swatches and the allocation rows of the Limits step.
 - **Equity Blue** (`line-equity`, #1d5fa8)
 - **Bond Green** (`line-bond`, #23764a)
 - **Commodity Yellow** (`line-commodity`, #e3b21a)
@@ -236,7 +236,7 @@ The line colours. Each asset class owns one and keeps it in allocation strips, t
 
 Every view shares the same three horizontal layers: the band (3.5rem minimum height), the route strip (7.25rem route map on white, closed by a 1px rule), and the work area on the grey ground. All three align to one page column (76rem maximum) with a fluid gutter (clamp(1rem, 4vw, 2.5rem)).
 
-There is no sidebar. The work area is two columns: a sheet that takes the remaining width and a fixed shoulder column (17.5rem) separated by 2rem. Plans and every plan step use both columns; History uses a single sheet. A plan's sheet is preceded by a breadcrumb at label size ("Plans / Plan of 6 Dec 2026, 11:00"). Inside a sheet, blocks sit 1.5rem apart, a section heading takes 3rem above and 0.75rem below, and the sheet is padded 2rem. The Parameters form lays its fields on an auto-fill grid of 15rem minimum columns; its selects and the allocation rows stop at 30rem. Every step ends with a *Next* row: a 1.5px ink rule across the sheet, 3rem above, holding the primary button.
+There is no sidebar. The work area is two columns: a sheet that takes the remaining width and a fixed shoulder column (17.5rem) separated by 2rem. Plans and every plan step use both columns; History uses a single sheet. A plan's sheet is preceded by a breadcrumb at label size ("Plans / Plan of 6 Dec 2026, 11:00"). Inside a sheet, blocks sit 1.5rem apart, a section heading takes 3rem above and 0.75rem below, and the sheet is padded 2rem. The Limits form lays its fields on an auto-fill grid of 15rem minimum columns; its selects and the allocation rows stop at 30rem. Every step ends with a *Next* row: a 1.5px ink rule across the sheet, 3rem above, holding the primary button.
 
 Spacing uses a seven-step scale (0.25, 0.5, 0.75, 1, 1.5, 2, 3rem). Tables are full width with numeric columns right-aligned and never wrapped; a table that cannot fit scrolls horizontally inside its own wrapper.
 
@@ -322,26 +322,30 @@ Short notes at label size, each opened by a 1.5px ink rule, with a small bold he
 Supporting tables ("Behind the numbers", each History entry) are native disclosures divided by 1px rules. The summary is weight 700 at width 90% with a soft-ink fact after it (a count, a period); it underlines on hover.
 
 ### Step tabs (plan)
-A plan's sheet opens with six numbered steps (Research, Ideas, ETFs, Parameters, Allocation, Orders) on one line under a 1px rule. Each reached step is a link at weight 600 in soft ink, its number at weight 800 and width 78%, followed by a soft-ink fact at label size ("3 ideas", "2 selected", "Mean-variance", "Recorded"). The current step turns ink and carries a 4px ink bar along the bottom, the same mark as the current page in the band. Steps the plan has not reached are set in the rule colour and are not links. They are a sequence, not a chart: no line joins them and they have no stations.
+A plan's sheet opens with five numbered steps (Research, Ideas, Limits, Allocation, Orders) on one line under a 1px rule. Each reached step is a link at weight 600 in soft ink, its number at weight 800 and width 78%, followed by a soft-ink fact at label size ("3 ideas", "2 selected", "Set", "Building", "Recorded"). The current step turns ink and carries a 4px ink bar along the bottom, the same mark as the current page in the band. Steps the plan has not reached are set in the rule colour and are not links. They are a sequence, not a chart: no line joins them and they have no stations.
 
 ### Plan list
 Plans, newest first, as full-width rows divided by 1px rules: the date and time in bold, where the plan stands ("At Ideas", "Recorded 6 Dec 2026") at weight 600, then the selected ideas in soft ink at label size. A row turns ground grey on hover. Below 40rem the three parts stack.
 
-### ETF choice
-Under each idea, its proposed ETFs as rows divided by soft rules: a checkbox, the ticker in bold and the fund name, then "you hold this" in ink at weight 600 for a held fund and soft-ink tags ("most direct", the asset class), Claude's reason at body size, and one line of fund facts at label size in soft ink, separated by middle dots and ending with the score in ink. A flag (no price data, expensive, too little history, moves almost exactly like another ETF of the idea) follows in ink at weight 600. Every proposed ETF starts ticked, as a candidate for the optimizer; a ticked row sits on the ground grey.
-After the ideas, *What you hold* lists each holding on a row divided by soft rules: the ticker in bold, the idea it is ticked in or "in no idea" as a flag, and Claude's reason below in soft ink.
+### Claude's ETFs
+Under each idea, the ETFs Claude chose as rows divided by soft rules: the ticker in bold and the fund name, then "you hold this" in ink at weight 600 for a held fund and the asset class as a soft-ink tag, with the target weight at weight 700 on the right. Claude's reason at body size, and one line of fund facts at label size in soft ink, separated by middle dots. A flag (expensive, too little history, vetoed for the next build) follows in ink at weight 600. A row the allocation holds sits on the ground grey. Each row ends with a small *Veto* disclosure in soft ink that opens a one-line form: a reason for Claude and a small button. Vetoed tickers are listed after the ideas, each with *Allow again*.
+After the ETFs, *What happens to your holdings* lists each holding on a row divided by soft rules: the ticker in bold and Claude's note below in soft ink.
 
 ### Decision control
 Three joined plates (Undecided, Selected, Rejected) with a 1.5px ink border and ink dividers, labels at label size. The chosen one fills with ink and its label turns white. A rejected idea keeps its place in the list with its title in soft ink, so the next session sees what was considered.
 
-### Bounds plate
-A grey ground plate holding a sleeve's limits on one line: a bold label, "at least" and "at most" fields with "%" after them, and a small Save button. Used under each idea's ETF list.
+### Idea limits
+On the Limits step, a table of the selected ideas: the title in bold with the kind and confidence in soft ink under it, then "At least" and "At most" fields with "%" after them, right-aligned. Saved with the rest of the form.
 
 ### Research log (Claude)
-While Claude works, the Research, Ideas, ETFs or Allocation step shows one status line: the time so far and the counts of researchers, searches and pages read. Below it is a log of its latest steps at label size, newest first, hung from a 4px ink rule on the left and scrolling after 24rem. Tool steps are in soft ink; what Claude says between steps is in ink, opened by "Claude" at weight 700. The section is set off from the tables above by a 4px ink rule across the sheet. The finished report opens in a disclosure and reads at 72ch, its headings at title size and its tables at label size.
+While Claude works, the Research, Ideas or Allocation step shows a status line: what Claude is doing now in bold (Thinking, a trial, reading a result), with the time so far, the counts of trials, researchers, searches and pages read, the thinking tokens and the model under it in soft ink at label size. While Claude thinks, its thinking streams into a ground-grey plate hung from a 4px rule-grey line, in italic soft ink. Claude's own checklist follows at label size: done items struck through, the current one in ink at weight 600. Each log line starts with its time in tabular figures; results, plan steps and what Claude says are in ink, finished thoughts in italic, warnings in band red. Below it is a log of its latest steps at label size, newest first, hung from a 4px ink rule on the left and scrolling after 24rem. Tool steps are in soft ink; what Claude says between steps is in ink, opened by "Claude" at weight 700. The section is set off from the tables above by a 4px ink rule across the sheet. The finished report opens in a disclosure and reads at 72ch, its headings at title size and its tables at label size.
 
-### Assessment (Claude)
-The last section of the Allocation step, under the backtest. Before a run: one soft-ink paragraph on what Claude reads and the spending cap, and a plain button. While Claude works it shows the research log. After: the run's facts in soft ink, the verdict as a bordered plate at body size ("Worth adjusting." in bold, then its meaning; a sound verdict takes the bond line colour on its border, a rethink fills with the band red and white text), Claude's summary hung from a 4px ink rule, "What holds up" as a short list, then the concerns as a numbered list, most severe first: the severity at label size and weight 600 (High in band red, Medium in ink, Low in soft ink), the title in bold, the evidence at body size, and the suggestion in soft ink ending in a link to the step where the change is made. An assessment of an earlier allocation folds into a disclosure under a notice.
+### Build (Claude)
+The Allocation step. While Claude builds, the research log shows, with the concerns and requests raised so far above it and the trials table below it. After the build, under the allocation's lead: the run's facts in soft ink, the verdict as a bordered plate at body size ("Worth adjusting." in bold, then its meaning; a sound verdict takes the bond line colour on its border, a rethink fills with the band red and white text), Claude's summary hung from a 4px ink rule, the setup in one line opened by "Setup." in bold, why that objective, and "What holds up" as a short list. Then the requests and the concerns, then the allocation tables, Claude's ETFs, the holdings and the trials.
+Requests are rows divided by soft rules at 72ch: the change in bold (old and new values), the trial that shows it in soft ink, Claude's reason, the expected effect in soft ink, and Accept and Reject as small buttons. An open request sits on the ground grey; a decided one states the decision at label size and weight 600 in place of the buttons, and a rejected one turns its change to soft ink.
+Concerns are a numbered list, most severe first: the severity at label size and weight 600 (High in band red, Medium in ink, Low in soft ink), the title in bold, the trial in soft ink, and the evidence at body size.
+The trials table runs newest first: number, what the trial tested, then Sharpe ratio, volatility, largest position, effective positions and turnover in tabular figures. The chosen trial sits on the ground grey in weight 600 and says "chosen" under its number; refused or unsolved trials are in soft ink with the reason under their description.
+A build that is out of date (the limits changed since) opens with a notice and the *Build again* disclosure open.
 
 ### Toast
 A dark ink plate with white weight-600 text, centred at the bottom of the viewport, rising 0.5rem over 240ms. Confirms a saved change or reports a failed action in one sentence.

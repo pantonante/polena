@@ -8,9 +8,17 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from robo_advisor.research.agent import ALLOWED, ETF_SKILL, ETFS_SCHEMA, IDEAS_SCHEMA, TOOLS, Progress, build_command
+from robo_advisor.research.agent import (
+    ALLOWED,
+    BUILD_SCHEMA,
+    BUILD_SKILL,
+    IDEAS_SCHEMA,
+    TOOLS,
+    Progress,
+    build_command,
+)
 from robo_advisor.web.app import create_app
-from robo_advisor.web.plans import build_sleeves, is_fresh, parse_ideas, read_options
+from robo_advisor.web.plans import is_fresh, migrate, parse_ideas, read_options
 from robo_advisor.web.store import DEFAULT_SETTINGS, SettingsError
 
 from conftest import ASSET_CLASSES, FakeMarket, make_engine, make_universe
@@ -81,64 +89,78 @@ def test_a_plan_goes_from_research_to_recorded_orders(app):
     assert (tmp_path / "plans" / pid / "plan.json").is_file()
     assert "**inflationary**" in client.get(f"/api/plans/{pid}/report/research").json()["markdown"]
 
-    # 2. Ideas: decide and give feedback, then Next asks Claude for ETFs.
-    assert client.post(f"/api/plans/{pid}/step", json={"step": "parameters"}).status_code == 409
-    assert client.post(f"/api/plans/{pid}/etfs").status_code == 422  # nothing selected yet
+    # 2. Ideas: decide and give feedback, then on to the limits.
+    assert client.post(f"/api/plans/{pid}/step", json={"step": "limits"}).status_code == 409  # still at research
     client.post(f"/api/plans/{pid}/step", json={"step": "ideas"})
+    assert client.post(f"/api/plans/{pid}/step", json={"step": "limits"}).status_code == 422  # nothing selected yet
     ids = {i["title"]: i["id"] for i in plan["ideas"]}
     for title in ids:
         client.patch(f"/api/plans/{pid}/ideas/{ids[title]}", json={"status": "selected"})
     client.patch(f"/api/plans/{pid}/ideas/{ids['Gold hedge']}", json={"feedback": "Physical gold only."})
     assert client.patch(f"/api/plans/{pid}/ideas/{ids['Gold hedge']}", json={"status": "maybe"}).status_code == 422
     client.put(f"/api/plans/{pid}/feedback", json={"feedback": "Keep it cheap."})
-    client.post(f"/api/plans/{pid}/etfs")
-    state = _wait(client, pid)
-    plan = state["plan"]
-    assert plan["step"] == "etfs" and plan["runs"]["etfs"]["status"] == "done", plan["runs"]["etfs"]
-    etf_context = json.loads((Path(plan["runs"]["etfs"]["folder"]) / "context.json").read_text())
-    assert etf_context["feedback"] == "Keep it cheap." and len(etf_context["ideas"]) == 3
-    # Holdings go with their weight, never an amount.
-    [held] = etf_context["portfolio"]["held"]
-    assert held["ticker"] == "EQ1" and 0 < held["weight"] < 0.2 and 0.8 < etf_context["portfolio"]["cash"] < 1
-    assert "20000" not in json.dumps(etf_context)
-    assert plan["etf_holdings"] == [{"ticker": "EQ1", "idea": ids["Global stocks"], "note": "Kept as the core."}]
-    assert "made-up" not in plan["etfs"]
-    stocks = plan["etfs"][ids["Global stocks"]]
-    # Every proposal is a candidate the optimizer may use.
-    assert [(e["ticker"], e["chosen"]) for e in stocks] == [("EQ1", True), ("EQ2", True), ("EQ3", True), ("EQ4", True)]
-    assert stocks[0]["role"] == "primary" and stocks[0]["facts"]["twins"] == []
-    assert stocks[0]["why"] == "EQ1 fits Global stocks." and stocks[0]["facts"]["expense_ratio"] is not None
-    assert next(i for i in plan["ideas"] if i["title"] == "Gold hedge")["etf_note"] == "Feedback seen: Physical gold only."
-    assert not plan["etfs_stale"]
+    assert client.post(f"/api/plans/{pid}/build", json={}).status_code == 409  # the limits come first
+    assert client.post(f"/api/plans/{pid}/step", json={"step": "limits"}).json()["plan"]["step"] == "limits"
 
-    # 3. ETFs: one equity ETF capped at 25% cannot hold 80%; it needs the others.
-    assert plan["build"]["problems"] == []
-    client.patch(f"/api/plans/{pid}/etfs/{ids['Global stocks']}", json={"chosen": ["EQ1"]})
-    plan = client.get(f"/api/state?plan={pid}").json()["plan"]
-    assert any("needs more than 1 usable ETF" in p for p in plan["build"]["problems"])
-    assert any("Global stocks has one usable ETF" in w for w in plan["build"]["warnings"])
-    client.patch(f"/api/plans/{pid}/etfs/{ids['Global stocks']}", json={"chosen": ["EQ1", "EQ2", "EQ3", "EQ4"]})
-    client.patch(f"/api/plans/{pid}/ideas/{ids['Gold hedge']}", json={"min": 0.02, "max": 0.06})
-    plan = client.get(f"/api/state?plan={pid}").json()["plan"]
-    assert plan["build"]["problems"] == [] and plan["build"]["classes"]["GOLD"] == "commodity"
-    assert client.patch(f"/api/plans/{pid}/etfs/{ids['Gold hedge']}", json={"chosen": ["ZZZ"]}).status_code == 422
-    client.post(f"/api/plans/{pid}/step", json={"step": "parameters"})
+    # 3. Limits are the owner's; Claude's own choices are not set here.
+    plan = client.put(f"/api/plans/{pid}/limits", json={
+        "allocation": {"equity": 0.75, "bond": 0.2, "commodity": 0.05}, "optimizer": "min_cvar",
+    }).json()["plan"]
+    assert plan["parameters"]["allocation"]["commodity"] == 0.05 and plan["parameters"]["optimizer"] == "mean_variance"
+    assert client.put(f"/api/plans/{pid}/limits", json={"allocation": {"equity": 0.5}}).status_code == 422
+    plan = client.patch(f"/api/plans/{pid}/ideas/{ids['Gold hedge']}", json={"min": 0.02, "max": 0.06}).json()["plan"]
+    assert plan["step"] == "limits" and plan["check"]["problems"] == []
 
-    # 4. Parameters, then optimize inside the sleeves.
-    client.put(f"/api/plans/{pid}/parameters", json={"allocation": {"equity": 0.75, "bond": 0.2, "commodity": 0.05}})
-    assert client.put(f"/api/plans/{pid}/parameters", json={"allocation": {"equity": 0.5}}).status_code == 422
-    assert client.post(f"/api/plans/{pid}/optimize").status_code == 202
+    # 4. Claude builds the allocation; Polena runs its setup with the backtest.
+    started = client.post(f"/api/plans/{pid}/build", json={"budget": 4, "note": "Keep it simple."}).json()
+    assert started["plan"]["step"] == "allocation" and started["agent"]["job"]["kind"] == "build"
     state = _wait(client, pid)
-    assert state["job"]["error"] is None, state["job"]
+    assert state["agent"]["job"]["error"] is None and state["job"]["error"] is None, (state["agent"]["job"], state["job"])
     plan = state["plan"]
-    assert plan["step"] == "allocation"
+    run = plan["runs"]["build"]
+    assert run["status"] == "done" and run["report"] == "build.md", run
+    folder = Path(run["folder"])
+    args = json.loads((folder / "args.json").read_text())
+    assert args[1].startswith("/polena:build") and args[args.index("--max-budget-usd") + 1] == "4.00"
+    servers = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]
+    assert servers["polena"]["type"] == "http" and "/mcp/" in servers["polena"]["url"]
+    assert "mcp__polena" in args and "--strict-mcp-config" in args
+
+    context = json.loads((folder / "context.json").read_text())
+    assert context["owner_note"] == "Keep it simple." and context["research"]["feedback"] == "Keep it cheap."
+    gold = next(i for i in context["ideas"] if i["title"] == "Gold hedge")
+    assert (gold["min"], gold["max"], gold["feedback"]) == (0.02, 0.06, "Physical gold only.")
+    assert context["limits"]["allocation"]["commodity"] == 0.05 and context["previous"] is None
+    # Holdings go with their weight and the size as a band, never an amount.
+    [held] = context["portfolio"]["held"]
+    assert held["ticker"] == "EQ1" and 0 < held["weight"] < 0.2 and context["portfolio"]["size"] == "under $25k"
+    assert 0 < context["costs"]["smallest_order"] < 0.01
+    text = json.dumps(context)
+    assert "20000" not in text and '"value"' not in text
+
+    build = plan["build"]
+    assert build["status"] == "done" and build["verdict"] == "adjust" and build["strengths"] == ["Spread across 7 ETFs."]
+    assert build["setup"]["objective"]["method"] == "risk_parity" and build["setup"]["tighter"] == {"max_position_weight": 0.2}
+    assert [e["ticker"] for e in build["etfs"]] == ["EQ1", "EQ2", "EQ3", "EQ4", "BD1", "BD2", "GOLD"]
+    assert build["etfs"][0]["why"] == "EQ1 adds breadth." and build["etfs"][0]["idea"] == ids["Global stocks"]
+    assert build["holdings"] == [{"ticker": "EQ1", "note": "Kept in the core."}]
+    assert plan["facts"]["GOLD"]["expense_ratio"] is not None  # Polena checks every fund Claude picked
+    assert not plan["build_stale"]
+
     report = plan["allocation"]["result"]
+    assert plan["allocation"]["optimizer"] == "risk_parity"
     assert report["optimization"]["success"], report["optimization"]["message"]
     by_name = {s["name"]: s for s in report["allocation"]["sleeves"]}
     assert 0.02 - 1e-4 <= by_name["Gold hedge"]["target"] <= 0.06 + 1e-4
+    assert max(w for t, w in report["weights"]["target"].items() if t != "_CASH") <= 0.2 + 1e-4  # Claude's tighter cap
     assert json.loads((tmp_path / "plans" / pid / "etfs.json").read_text()) == ["EQ1", "EQ2", "EQ3", "EQ4", "BD1", "BD2", "GOLD"]
     assert json.loads((tmp_path / "etfs.json").read_text()) == ["EQ1"]  # the CLI's list is not touched
     assert state["session"]["plan"] == pid and state["settings"]["allocation"]["commodity"] == 0.05
+    assert "| Trial |" in client.get(f"/api/plans/{pid}/report/build").json()["markdown"]
+
+    # A changed limit leaves the plan where it is and marks the build as out of date.
+    plan = client.patch(f"/api/plans/{pid}/ideas/{ids['Gold hedge']}", json={"max": 0.07}).json()["plan"]
+    assert plan["step"] == "allocation" and plan["build_stale"]
 
     # 5. Orders, recorded: the plan is done and in the history.
     client.post(f"/api/plans/{pid}/step", json={"step": "orders"})
@@ -149,108 +171,175 @@ def test_a_plan_goes_from_research_to_recorded_orders(app):
     assert state["history"][-1]["plan"] == pid
     assert state["plans"][0]["step"] == "done"
     assert client.post(f"/api/plans/{pid}/research", json={}).status_code == 409
+    assert client.post(f"/api/plans/{pid}/build", json={}).status_code == 409
 
 
-def _to_allocation(client):
-    """A plan walked to an optimized allocation, every idea and ETF kept."""
+def _to_limits(client):
+    """A plan with every idea selected, at the limits step."""
     pid = _plan(client)["id"]
     client.post(f"/api/plans/{pid}/research", json={})
     plan = _wait(client, pid)["plan"]
     client.post(f"/api/plans/{pid}/step", json={"step": "ideas"})
     for idea in plan["ideas"]:
         client.patch(f"/api/plans/{pid}/ideas/{idea['id']}", json={"status": "selected"})
-    client.post(f"/api/plans/{pid}/etfs")
-    _wait(client, pid)
-    client.post(f"/api/plans/{pid}/step", json={"step": "parameters"})
-    client.put(f"/api/plans/{pid}/parameters", json={"allocation": {"equity": 0.75, "bond": 0.2, "commodity": 0.05}})
-    client.post(f"/api/plans/{pid}/optimize")
-    state = _wait(client, pid)
-    assert state["plan"]["step"] == "allocation" and state["plan"]["allocation"]["verdict"] != "none", state["job"]
+    client.post(f"/api/plans/{pid}/step", json={"step": "limits"})
+    client.put(f"/api/plans/{pid}/limits", json={"allocation": {"equity": 0.75, "bond": 0.2, "commodity": 0.05}})
     return pid
 
 
-def test_claude_assesses_the_allocation_without_seeing_amounts(app):
-    client, _, _ = app
-    pid = _plan(client)["id"]
-    assert client.post(f"/api/plans/{pid}/review").status_code == 409  # nothing to assess yet
+def _to_allocation(client):
+    """A plan Claude has built an allocation for."""
+    pid = _to_limits(client)
+    client.post(f"/api/plans/{pid}/build", json={})
+    state = _wait(client, pid)
+    assert state["plan"]["allocation"]["verdict"] != "none", (state["agent"]["job"], state["job"])
+    return pid
 
+
+def test_a_new_build_continues_from_the_last_and_keeps_the_owners_vetoes(app, monkeypatch):
+    client, _, _ = app
     pid = _to_allocation(client)
-    plan = client.get(f"/api/state?plan={pid}").json()["plan"]
-    assert plan["review"] is None and plan["runs"]["review"] is None and not plan["review_stale"]
-    assert client.post(f"/api/plans/{pid}/review", json={"budget": 3}).status_code == 202
+    first = client.get(f"/api/state?plan={pid}").json()["plan"]["build"]
+
+    plan = client.post(f"/api/plans/{pid}/vetoes", json={"ticker": "bd2", "note": "Too small a fund."}).json()["plan"]
+    assert plan["vetoed"] == {"BD2": "Too small a fund."} and plan["build_stale"]
+    assert client.post(f"/api/plans/{pid}/vetoes", json={"ticker": ""}).status_code == 422
+
+    client.post(f"/api/plans/{pid}/build", json={})
     state = _wait(client, pid)
     plan = state["plan"]
-    run = plan["runs"]["review"]
-    assert run["status"] == "done" and run["report"] == "review.md", run
-    review = plan["review"]
-    assert review["verdict"] == "adjust" and review["strengths"] == ["Costs are low."]
-    assert review["allocation"] == plan["allocation"]["id"] and not plan["review_stale"]
-    # Most severe first; labels Polena does not know are made safe.
-    assert [(c["title"], c["severity"], c["step"]) for c in review["concerns"]] == [
-        ("One ETF carries the core", "high", "etfs"), ("Odd", "medium", "none"), ("Small", "low", "none")]
-    assert plan["step"] == "allocation"  # nothing in the plan moved
+    assert plan["runs"]["build"]["status"] == "done", plan["runs"]["build"]
+    context = json.loads((Path(plan["runs"]["build"]["folder"]) / "context.json").read_text())
+    assert context["previous"]["setup"] == first["setup"] and context["previous"]["verdict"] == "adjust"
+    assert context["limits"]["vetoed"] == [{"ticker": "BD2", "note": "Too small a fund."}]
+    assert "BD2" not in [e["ticker"] for e in plan["build"]["etfs"]] and not plan["build_stale"]
+    assert plan["build_previous"]["run"] == first["run"]
+    assert len(list(Path(plan["folder"]).glob("build-*"))) == 1  # the first round is kept
 
-    folder = Path(run["folder"])
-    args = json.loads((folder / "args.json").read_text())
-    assert args[1].startswith("/polena:review") and args[args.index("--max-budget-usd") + 1] == "3.00"
-    context = json.loads((folder / "context.json").read_text())
-    assert context["portfolio_size"] == "under $25k"
-    assert {"research", "etfs", "parameters", "allocation"} <= set(context)
-    assert context["allocation"]["backtest"] is None or "strategy" in context["allocation"]["backtest"]
-    assert len(context["research"]["ideas"]) == 3 and context["etfs"]["ideas"]
-    text = json.dumps(context)
-    for amount in ("portfolio_value", "residual_cash", "price", "shares", "min_trade_value", "20000"):
-        assert amount not in text, amount
-    trades = context["allocation"]["trades"]
-    assert trades and all(abs(t["weight_change"]) < 1 for t in trades)
-    assert "Size: under $25k" in client.get(f"/api/plans/{pid}/report/review").json()["markdown"]
+    # A setup that loosens a limit is refused, however it arrives; the last good build stays.
+    monkeypatch.setenv("FAKE_CLAUDE_SETUP", "loose")
+    client.post(f"/api/plans/{pid}/build", json={})
+    state = _wait(client, pid)
+    error = state["agent"]["job"]["error"]
+    assert "does not keep your limits" in error and "loosens" in error
+    plan = state["plan"]
+    assert plan["build"]["status"] == "failed" and plan["build_previous"]["setup"]
+    assert plan["allocation"] is not None  # the earlier allocation is still there
 
-    # A new allocation leaves the assessment behind, marked as about the old one.
-    client.post(f"/api/plans/{pid}/optimize", json={"optimizer": "risk_parity"})
-    plan = _wait(client, pid)["plan"]
-    assert plan["review"]["verdict"] == "adjust" and plan["review_stale"]
+    # Claude's last good setup can be run again without Claude.
+    plan = client.delete(f"/api/plans/{pid}/vetoes/BD2").json()["plan"]
+    assert plan["vetoed"] == {}
+    assert client.post(f"/api/plans/{pid}/build/run").status_code == 202
+    state = _wait(client, pid)
+    assert state["job"]["error"] is None and state["plan"]["allocation"]["verdict"] != "none"
+    assert "BD2" not in state["plan"]["allocation"]["result"]["weights"]["target"]
 
 
-def test_editing_an_earlier_step_moves_back_and_reuses_what_did_not_change(app):
+def _mcp(client, token, method, params=None, id=1):
+    body = {"jsonrpc": "2.0", "method": method, **({"id": id} if id is not None else {}), "params": params or {}}
+    return client.post(f"/mcp/{token}", json=body)
+
+
+def _call(client, token, name, arguments):
+    answer = _mcp(client, token, "tools/call", {"name": name, "arguments": arguments}).json()["result"]
+    return answer["isError"], answer["content"][0]["text"]
+
+
+def test_claude_tries_setups_raises_concerns_and_asks_for_changes_while_it_works(app, monkeypatch):
     client, _, _ = app
-    pid = _plan(client)["id"]
-    client.post(f"/api/plans/{pid}/research", json={})
-    plan = _wait(client, pid)["plan"]
-    client.post(f"/api/plans/{pid}/step", json={"step": "ideas"})
-    stocks = next(i for i in plan["ideas"] if i["title"] == "Global stocks")["id"]
-    client.patch(f"/api/plans/{pid}/ideas/{stocks}", json={"status": "selected"})
-    started = client.post(f"/api/plans/{pid}/etfs").json()
-    assert started["plan"]["step"] == "etfs" and started["agent"]["job"]["kind"] == "etfs"  # the page shows the run
-    plan = _wait(client, pid)["plan"]
-    first_run = plan["runs"]["etfs"]["id"]
-    client.patch(f"/api/plans/{pid}/etfs/{stocks}", json={"chosen": ["EQ1", "EQ2"]})
+    pid = _to_limits(client)
+    ideas = {i["title"]: i["id"] for i in client.get(f"/api/state?plan={pid}").json()["plan"]["ideas"]}
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "slow")
+    plan = client.post(f"/api/plans/{pid}/build", json={}).json()["plan"]
+    folder = Path(plan["folder"]) / "build"
+    for _ in range(500):
+        if (folder / "args.json").exists():
+            break
+        time.sleep(0.02)
+    args = json.loads((folder / "args.json").read_text())
+    url = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["polena"]["url"]
+    token = url.rsplit("/", 1)[1]
 
-    # Back to ideas with nothing changed: Next reuses Claude's ETFs and the ticks.
-    client.patch(f"/api/plans/{pid}/ideas/{stocks}", json={"status": "selected"})
-    assert client.get(f"/api/state?plan={pid}").json()["plan"]["step"] == "ideas"
-    plan = client.post(f"/api/plans/{pid}/etfs").json()["plan"]
-    assert plan["step"] == "etfs" and plan["runs"]["etfs"]["id"] == first_run
+    assert client.post("/mcp/not-the-token", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 404
+    assert client.get(f"/mcp/{token}").status_code == 405
+    init = _mcp(client, token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()["result"]
+    assert init["protocolVersion"] == "2025-06-18" and "tools" in init["capabilities"]
+    assert _mcp(client, token, "notifications/initialized", id=None).status_code == 202
+    tools = _mcp(client, token, "tools/list").json()["result"]["tools"]
+    assert [t["name"] for t in tools] == ["fund_facts", "optimize", "raise_concern", "request_change"]
+    assert _mcp(client, token, "nope").json()["error"]["code"] == -32601
 
-    # New feedback makes the ETFs stale; asking again keeps the owner's ticks.
-    client.patch(f"/api/plans/{pid}/ideas/{stocks}", json={"feedback": "Prefer accumulating funds."})
-    assert client.get(f"/api/state?plan={pid}").json()["plan"]["etfs_stale"]
-    client.post(f"/api/plans/{pid}/etfs")
-    plan = _wait(client, pid)["plan"]
-    assert plan["runs"]["etfs"]["id"] != first_run
-    assert [e["ticker"] for e in plan["etfs"][stocks] if e["chosen"]] == ["EQ1", "EQ2"]
-    assert [e["decided"] for e in plan["etfs"][stocks]] == [False, False, True, True]
-    assert len(list((Path(plan["folder"])).glob("etfs-*"))) == 1  # the first round is kept
+    stocks, bonds, gold = ideas["Global stocks"], ideas["Quality bonds"], ideas["Gold hedge"]
+    etfs = [{"ticker": t, "idea": stocks, "asset_class": "equity"} for t in ("EQ1", "EQ2", "EQ3", "EQ4")] + [
+        {"ticker": "BD1", "idea": bonds, "asset_class": "bond"}, {"ticker": "BD2", "idea": bonds, "asset_class": "bond"},
+        {"ticker": "GOLD", "idea": gold, "asset_class": "commodity"}]
 
-    # Revising the ideas with feedback keeps decisions on ideas that stay.
-    client.put(f"/api/plans/{pid}/feedback", json={"feedback": "Give me more tilts."})
-    client.post(f"/api/plans/{pid}/research", json={"revise": True})
+    # The owner's limits cannot be loosened, only tightened.
+    failed, text = _call(client, token, "optimize", {"etfs": etfs, "objective": {"method": "mean_variance"},
+                                                     "tighter": {"max_position_weight": 0.5}})
+    assert failed and "loosens the owner's limit" in text and "request_change" in text
+    failed, text = _call(client, token, "optimize", {"etfs": etfs + [{"ticker": "X", "idea": "nope", "asset_class": "equity"}],
+                                                     "objective": {"method": "mean_variance"}})
+    assert failed and "not the id of a selected idea" in text
+
+    failed, text = _call(client, token, "optimize", {
+        "etfs": etfs, "objective": {"method": "mean_variance", "mvo_mode": "max_sharpe"},
+        "estimates": {"return_estimator": "shrunk"}, "tighter": {"ideas": {gold: {"max": 0.04}}},
+        "note": "max Sharpe, gold at most 4%",
+    })
+    assert not failed, text
+    result = json.loads(text)
+    assert result["trial"] == 3 and result["solved"], result
+    assert {w["ticker"] for w in result["weights"]} >= {"EQ1"} and "risk_share" in result["weights"][0]
+    shares = [w["risk_share"] for w in result["weights"] if w["risk_share"] is not None]
+    assert abs(sum(shares) - 1) < 0.02
+    gold_row = next(i for i in result["ideas"] if i["id"] == gold)
+    assert gold_row["max"] == 0.04 and gold_row["target"] <= 0.04 + 1e-4
+    assert {c["asset_class"] for c in result["asset_classes"]} >= {"equity", "bond", "commodity"}
+    assert result["concentration"]["positions"] >= 1 and "turnover" in result["trading"]
+    assert "backtest" not in result and "portfolio_value" not in text and "20000" not in text
+
+    failed, text = _call(client, token, "fund_facts", {"tickers": ["EQ1", "eq2"]})
+    assert not failed and set(json.loads(text)["facts"]) == {"EQ1", "EQ2"}
+
+    # Concerns and requests show on the page while Claude works.
+    failed, text = _call(client, token, "raise_concern", {"title": "Bonds are thin", "detail": "Two bond ETFs.",
+                                                          "severity": "high", "trial": 3})
+    assert not failed
+    failed, text = _call(client, token, "request_change", {"kind": "idea_bounds", "idea": gold, "min": 0.0, "max": 0.1,
+                                                           "reason": "Gold binds at 6% in trial 3.", "expected": "More ballast."})
+    assert not failed
+    failed, text = _call(client, token, "request_change", {"kind": "new_idea", "title": "Short Treasuries",
+                                                           "thesis": "Ballast.", "idea_kind": "core", "max": 0.2,
+                                                           "reason": "Bond risk sits in one ETF.", "expected": "Spread."})
+    assert not failed
+    failed, text = _call(client, token, "request_change", {"kind": "asset_classes", "allocation": {"equity": 0.5},
+                                                           "reason": "x", "expected": "y"})
+    assert failed and "100%" in text
+    plan = client.get(f"/api/state?plan={pid}").json()["plan"]
+    build = plan["build"]
+    assert [t["n"] for t in build["trials"]] == [1, 2, 3] and build["trials"][2]["solved"]
+    assert build["trials"][0]["error"] and build["trials"][2]["note"] == "max Sharpe, gold at most 4%"
+    assert [c["title"] for c in build["concerns"]] == ["Bonds are thin"]
+    assert [(r["kind"], r["decision"]) for r in build["requests"]] == [("idea_bounds", "open"), ("new_idea", "open")]
+    assert (folder / "trials" / "3.json").is_file()
+
+    # The owner cannot change the plan under Claude; stopping keeps what it found.
+    assert client.patch(f"/api/plans/{pid}/ideas/{gold}", json={"max": 0.1}).status_code == 409
+    client.delete(f"/api/plans/{pid}/run")
     plan = _wait(client, pid)["plan"]
-    assert plan["step"] == "ideas"
-    assert "Small value" in [i["title"] for i in plan["ideas"]]
-    kept = next(i for i in plan["ideas"] if i["title"] == "Global stocks")
-    assert kept["id"] == stocks and kept["status"] == "selected" and kept["feedback"] == "Prefer accumulating funds."
-    revise_context = json.loads((Path(plan["runs"]["research"]["folder"]) / "context.json").read_text())
-    assert revise_context["previous"]["feedback"] == "Give me more tilts."
+    assert plan["build"]["status"] == "stopped" and plan["build"]["concerns"]
+    assert _mcp(client, token, "ping").status_code == 404  # the tools end with the run
+
+    # Accepting a request makes the change; rejecting does not.
+    bounds, new_idea = plan["build"]["requests"]
+    plan = client.patch(f"/api/plans/{pid}/requests/{bounds['id']}", json={"decision": "accepted"}).json()["plan"]
+    assert next(i for i in plan["ideas"] if i["id"] == gold)["max"] == 0.1
+    assert client.patch(f"/api/plans/{pid}/requests/{bounds['id']}", json={"decision": "rejected"}).status_code == 422
+    plan = client.patch(f"/api/plans/{pid}/requests/{new_idea['id']}", json={"decision": "accepted"}).json()["plan"]
+    added = next(i for i in plan["ideas"] if i["title"] == "Short Treasuries")
+    assert added["status"] == "selected" and added["kind"] == "core" and added["max"] == 0.2 and added["from_build"]
+    assert client.patch(f"/api/plans/{pid}/requests/nope", json={"decision": "accepted"}).status_code == 404
 
 
 def test_new_plan_can_start_from_recent_research(app):
@@ -302,23 +391,30 @@ def test_failures_are_reported_and_a_run_can_be_stopped(app, monkeypatch):
     assert client.delete(f"/api/plans/{pid}/run").status_code == 409
 
 
-def test_an_open_session_from_elsewhere_blocks_optimizing(app):
+def test_an_open_session_from_elsewhere_blocks_building(app):
     client, tmp_path, _ = app
-    state_file = tmp_path / "state.json"
-    state_file.write_text(json.dumps({"session": {"created": "2026-12-05T10:00:00", "orders": []}}))
-    pid = _plan(client)["id"]
-    client.post(f"/api/plans/{pid}/research", json={})
-    plan = _wait(client, pid)["plan"]
-    client.post(f"/api/plans/{pid}/step", json={"step": "ideas"})
-    for idea in plan["ideas"]:
-        client.patch(f"/api/plans/{pid}/ideas/{idea['id']}", json={"status": "selected"})
-    client.post(f"/api/plans/{pid}/etfs")
-    plan = _wait(client, pid)["plan"]
-    stocks = next(i for i in plan["ideas"] if i["title"] == "Global stocks")["id"]
-    client.patch(f"/api/plans/{pid}/etfs/{stocks}", json={"chosen": ["EQ1", "EQ2", "EQ3", "EQ4"]})
-    client.post(f"/api/plans/{pid}/step", json={"step": "parameters"})
-    response = client.post(f"/api/plans/{pid}/optimize")
+    pid = _to_limits(client)
+    (tmp_path / "state.json").write_text(json.dumps({"session": {"created": "2026-12-05T10:00:00", "orders": []}}))
+    response = client.post(f"/api/plans/{pid}/build", json={})
     assert response.status_code == 409 and "2026-12-05" in response.json()["detail"]
+
+
+def test_limits_that_cannot_work_block_a_build_before_claude_runs(app):
+    client, _, _ = app
+    pid = _to_limits(client)
+    ideas = client.get(f"/api/state?plan={pid}").json()["plan"]["ideas"]
+    for idea in ideas:
+        client.patch(f"/api/plans/{pid}/ideas/{idea['id']}", json={"min": 0.4, "max": 1.0})
+    plan = client.get(f"/api/state?plan={pid}").json()["plan"]
+    assert plan["check"]["problems"] == ["The ideas' minimums add up to 120%, more than the whole portfolio."]
+    response = client.post(f"/api/plans/{pid}/build", json={})
+    assert response.status_code == 422 and "120%" in response.json()["detail"]
+
+
+def test_plans_from_earlier_versions_open_at_the_limits():
+    old = {"id": "x", "step": "parameters", "runs": {"research": None, "etfs": None, "review": None}, "ideas": []}
+    plan = migrate(old)
+    assert plan["step"] == "limits" and plan["runs"]["build"] is None and plan["vetoed"] == {} and plan["build"] is None
 
 
 def test_unknown_plans_are_not_found(app):
@@ -326,21 +422,6 @@ def test_unknown_plans_are_not_found(app):
     assert client.get("/api/state?plan=../etc").json()["plan"] is None
     assert client.post("/api/plans/../x/research", json={}).status_code == 404
     assert client.post("/api/plans/2026-01-01-000000/research", json={}).status_code == 404
-
-
-def test_only_the_owners_own_ticks_survive_a_new_round():
-    from robo_advisor.web.plans import parse_etfs
-
-    plan = {"ideas": [{"id": "c", "title": "Core", "status": "selected"}], "etfs": {"c": [
-        {"ticker": "VTI", "chosen": True},                     # an earlier default
-        {"ticker": "VEA", "chosen": False},                    # an earlier default, under the old rule
-        {"ticker": "VWO", "chosen": False, "decided": True},   # the owner unticked it
-    ]}}
-    answer = {"ideas": [{"id": "c", "etfs": [
-        {"ticker": t, "name": t, "asset_class": "equity", "why": "", "role": "alternative"} for t in ("VTI", "VEA", "VWO", "AVUV")
-    ]}]}
-    etfs, _ = parse_etfs(answer, plan)
-    assert [(e["ticker"], e["chosen"]) for e in etfs["c"]] == [("VTI", True), ("VEA", True), ("VWO", False), ("AVUV", True)]
 
 
 def test_ideas_keep_the_owners_decisions_on_revision():
@@ -354,74 +435,6 @@ def test_ideas_keep_the_owners_decisions_on_revision():
         ("gold", "a1", "rejected", 0.03), ("World", ideas[1]["id"], "proposed", 1.0)]
 
 
-def test_sleeves_explain_what_blocks_the_optimization():
-    plan = {"ideas": [
-        {"id": "c", "title": "Core", "kind": "core", "status": "selected", "min": 0.9, "max": 1.0},
-        {"id": "t", "title": "Tilt", "kind": "tilt", "status": "selected", "min": 0.2, "max": 0.3},
-        {"id": "n", "title": "Nothing ticked", "kind": "tilt", "status": "selected", "min": 0.0, "max": 0.05},
-    ], "etfs": {
-        "c": [{"ticker": "VT", "asset_class": "equity", "chosen": True, "facts": {"history_days": 100}}],
-        "t": [{"ticker": "GLDM", "asset_class": "commodity", "chosen": True, "facts": None}],
-        "n": [{"ticker": "X", "asset_class": "equity", "chosen": False, "facts": None}],
-    }}
-    built = build_sleeves(plan, {**DEFAULT_SETTINGS, "allocation": {"equity": 0.8, "bond": 0.2}})
-    text = " ".join(built["problems"])
-    assert "Core needs at least 90%" in text and "add up to 110%" in text
-    assert "no ticked ETF is bond" in text
-    assert any("Nothing ticked has no ETF ticked" in w for w in built["warnings"])
-    assert any("VT has 100 days" in w for w in built["warnings"])
-
-    # An idea's ceiling can leave its asset class short of the target.
-    plan["ideas"] = [{**plan["ideas"][0], "min": 0.0, "max": 0.06}]
-    plan["etfs"]["c"] = [{"ticker": t, "asset_class": "equity", "chosen": True, "facts": None} for t in ("VT", "VTI", "VXUS", "IEFA")]
-    built = build_sleeves(plan, {**DEFAULT_SETTINGS, "allocation": {"equity": 1.0}})
-    assert built["problems"] == ["Equity needs at least 95%, but the ideas holding it allow 6% (Core at most 6%). Raise their limits in the ETFs step."]
-
-
-def test_near_duplicate_etfs_count_once():
-    import numpy as np
-    import pandas as pd
-
-    from robo_advisor.web.plans import twin_pairs, usable
-
-    rng = np.random.default_rng(1)
-    base = rng.normal(0, 0.01, 400)
-    returns = pd.DataFrame({
-        "VT": base, "VTI": base + rng.normal(0, 0.001, 400), "VWO": rng.normal(0, 0.01, 400),
-    })
-    prices = 100 * (1 + returns).cumprod()
-    plan = {"etfs": {"c": [{"ticker": t} for t in ("VT", "VTI", "VWO")]}}
-    pairs = twin_pairs(plan, prices)
-    assert [t["ticker"] for t in pairs[("c", "VT")]] == ["VTI"] and ("c", "VWO") not in pairs
-    chosen = [{"ticker": t, "facts": {"twins": pairs.get(("c", t), [])}} for t in ("VT", "VTI", "VWO")]
-    kept, merged = usable(chosen, 0.95)
-    assert kept == ["VT", "VWO"] and merged[0][:2] == ("VT", "VTI")
-    assert usable(chosen, 0.999)[0] == ["VT", "VTI", "VWO"]
-
-
-def test_proposals_that_copy_a_holding_are_found():
-    import numpy as np
-    import pandas as pd
-
-    from robo_advisor.web.plans import held_twins
-
-    rng = np.random.default_rng(2)
-    gold = rng.normal(0, 0.01, 400)
-    returns = pd.DataFrame({
-        "GLD": gold, "GLDM": gold + rng.normal(0, 0.0005, 400), "VTI": rng.normal(0, 0.01, 400),
-    })
-    prices = 100 * (1 + returns).cumprod()
-    plan = {"etfs": {"g": [{"ticker": "GLDM"}], "c": [{"ticker": "VTI"}]}}
-    found = held_twins(plan, prices, ["GLD", "VTI"])
-    # GLDM copies GLD, held outside the proposals; VTI is proposed, so it is no outside copy.
-    assert list(found) == ["GLDM"] and found["GLDM"][0]["ticker"] == "GLD" and found["GLDM"][0]["correlation"] > 0.99
-    # Held too, GLDM is still flagged: GLD is the same gold outside the plan.
-    assert list(held_twins(plan, prices, ["GLD", "GLDM"])) == ["GLDM"]
-    # Once GLD is proposed as well, the idea's own twin check covers it.
-    plan["etfs"]["g"].append({"ticker": "GLD"})
-    assert held_twins(plan, prices, ["GLD", "GLDM"]) == {}
-
-
 def test_command_limits_claude_to_research_tools():
     command = build_command(["claude"], 12.5, "opus")
     assert command[command.index("--max-budget-usd") + 1] == "12.50"
@@ -429,9 +442,13 @@ def test_command_limits_claude_to_research_tools():
     assert command[command.index("--permission-mode") + 1] == "dontAsk"
     assert json.loads(command[command.index("--json-schema") + 1]) == IDEAS_SCHEMA
     assert command[command.index("-p") + 1].startswith("/polena:ideas")
-    etfs = build_command(["claude"], 3, skill=ETF_SKILL)
-    assert etfs[etfs.index("-p") + 1].startswith("/polena:etfs")
-    assert json.loads(etfs[etfs.index("--json-schema") + 1]) == ETFS_SCHEMA
+    assert "--mcp-config" not in command and "mcp__polena" not in command
+    build = build_command(["claude"], 3, skill=BUILD_SKILL, mcp_url="http://127.0.0.1:8377/mcp/abc")
+    assert build[build.index("-p") + 1].startswith("/polena:build")
+    assert json.loads(build[build.index("--json-schema") + 1]) == BUILD_SCHEMA
+    config = json.loads(build[build.index("--mcp-config") + 1])
+    assert config == {"mcpServers": {"polena": {"type": "http", "url": "http://127.0.0.1:8377/mcp/abc"}}}
+    assert "mcp__polena" in build and "--strict-mcp-config" in build
     assert "Bash" not in TOOLS and not any(rule.startswith("Bash") for rule in ALLOWED)
     assert "Write(./**)" in ALLOWED and "Write" not in ALLOWED
     assert "--model" not in build_command(["claude"], 5)
@@ -448,12 +465,46 @@ def test_progress_counts_researchers_searches_and_skills():
         {"type": "text", "text": "thinking"},
     ]}})
     snap = progress.snapshot()
-    assert snap["counts"] == {"researchers": 1, "searches": 1, "pages": 1, "skills": 0}
+    assert snap["counts"] == {"researchers": 1, "searches": 1, "pages": 1, "skills": 0, "trials": 0}
     assert [(a["kind"], a["text"]) for a in snap["activity"]] == [
-        ("tool", "Claude Code started"), ("tool", "Researcher: Rates"), ("tool", "Searching: cpi"),
-        ("tool", "Reading www.bls.gov"), ("text", "thinking")]
+        ("tool", "Claude Code started with m"), ("tool", "Researcher: Rates"), ("tool", "Searching: cpi"),
+        ("tool", "Reading www.bls.gov"), ("tool", "Reading context.json"), ("text", "thinking")]
     progress.read({"type": "assistant", "parent_tool_use_id": "t1", "message": {"content": [{"type": "text", "text": "sub"}]}})
     assert progress.snapshot()["activity"][-1]["text"] == "thinking"  # researchers' own text stays out
+    progress.read({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "mcp__polena__optimize", "input": {"note": "risk parity, 7 ETFs"}},
+        {"type": "tool_use", "name": "mcp__polena__raise_concern", "input": {"title": "Bonds are thin"}},
+    ]}})
+    snap = progress.snapshot()
+    assert snap["counts"]["trials"] == 1
+    assert [a["text"] for a in snap["activity"][-2:]] == ["Trial: risk parity, 7 ETFs", "Concern: Bonds are thin"]
+
+
+def test_progress_follows_thinking_and_reads_trial_results():
+    progress = Progress()
+    stream = lambda inner: progress.read({"type": "stream_event", "event": inner})
+    stream({"type": "content_block_start", "content_block": {"type": "thinking"}})
+    stream({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Equity binds; "}})
+    stream({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "try risk parity."}})
+    progress.read({"type": "system", "subtype": "thinking_tokens", "estimated_tokens_delta": 250})
+    snap = progress.snapshot()
+    assert snap["now"] == "Thinking: Equity binds; try risk parity." and snap["thinking"] == "Equity binds; try risk parity."
+    assert snap["thought_tokens"] == 250
+    progress.read({"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "Equity binds; try risk parity."},
+        {"type": "tool_use", "id": "t1", "name": "mcp__polena__optimize", "input": {"note": "risk parity"}},
+    ]}})
+    trial = {"trial": 1, "solved": True, "expected": {"sharpe": 0.4, "volatility": 0.1},
+             "concentration": {"largest": 0.2, "effective_positions": 5.5}, "ideas": [{"title": "Gold", "binds": "at its maximum"}]}
+    progress.read({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": json.dumps(trial)}]}]}})
+    snap = progress.snapshot()
+    assert [(a["kind"], a["text"]) for a in snap["activity"]] == [
+        ("thinking", "Equity binds; try risk parity."),
+        ("tool", "Trial: risk parity"),
+        ("result", "Trial 1: Sharpe 0.40, volatility 10.0%, largest 20.0%, 5.5 effective positions; at its limit: Gold"),
+    ]
+    assert snap["thinking"] == "" and snap["now"] == "Reading the result"
 
 
 def test_options_are_checked():
@@ -498,7 +549,7 @@ def test_installed_skills_are_listed_without_a_model_call(app, tmp_path, monkeyp
     catalog = client.post("/api/research/skills").json()["agent"]["catalog"]
     assert time.monotonic() - started < 10
     by_name = {s["name"]: s for s in catalog["skills"]}
-    assert "polena:ideas" not in by_name and "polena:etfs" not in by_name
+    assert "polena:ideas" not in by_name and "polena:build" not in by_name
     assert by_name["deep-research"]["always"] and not by_name["deep-research"]["suggested"]
     assert by_name["macro-regime-detector"]["suggested"]
     assert not by_name["theme-factory"]["suggested"]

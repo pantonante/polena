@@ -22,6 +22,7 @@ from robo_advisor.models.constraints import AllocationConstraints, Sleeve
 from robo_advisor.models.etf_universe import ETFUniverse
 from robo_advisor.report import ReportGenerator
 from robo_advisor.research import MarketData, YahooMarketData
+from robo_advisor.web.build import MemoFetcher, risk_shares
 from robo_advisor.web.plans import Cache, PlanStore, add_plan_routes, summarize
 from robo_advisor.web.store import (
     SettingsError,
@@ -157,6 +158,7 @@ def create_app(
     plans_path: Path | None = None,
     market_factory: MarketFactory = YahooMarketData,
     claude_command: list[str] | None = None,
+    base_url: str = "http://127.0.0.1:8377",
 ) -> FastAPI:
     """Create the web app.
 
@@ -173,6 +175,8 @@ def create_app(
             tests.
         claude_command: The Claude Code command used for research runs;
             defaults to ``["claude"]``.
+        base_url: Where the app listens; Claude reaches Polena's tools for
+            a build there.
 
     Returns:
         The FastAPI application.
@@ -215,20 +219,78 @@ def create_app(
             "agent": agent,
         }
 
-    def start_plan_optimization(plan: dict[str, Any], parameters: dict[str, Any], built: dict[str, Any]) -> None:
+    def start_plan_optimization(
+        plan: dict[str, Any], settings: dict[str, Any], classes: dict[str, str], memo: dict[Any, Any] | None
+    ) -> None:
         if job["status"] == "running":
-            raise HTTPException(status_code=409, detail="An optimization is already running.")
-        settings = {**parameters, "sleeves": built["sleeves"]}
+            raise RuntimeError("An optimization is already running. Run Claude's setup again when it ends.")
         job.update(status="running", stage="Starting", error=None, warnings=[], plan=plan["id"])
         threading.Thread(
             target=run_analysis,
-            args=(settings, plans.folder(plan["id"]) / "etfs.json", built["classes"], plan["id"]),
+            args=(settings, plans.folder(plan["id"]) / "etfs.json", classes, plan["id"], memo),
             daemon=True,
         ).start()
 
+    def analyze(
+        settings: dict[str, Any],
+        etfs_path: Path,
+        classes: dict[str, str] | None,
+        memo: dict[Any, Any] | None,
+        stage: dict[str, Any],
+    ) -> tuple[dict[str, Any], RebalancingEngine]:
+        """Run the engine once; its progress and warnings go to ``stage``.
+
+        With ``memo``, market data and fund details are fetched once for
+        every run that shares it: the trials of one build and its final run.
+        """
+        with contextlib.redirect_stdout(_StageWriter(stage)):
+            engine = engine_factory(settings)
+            universe = universe_factory(etfs_path)
+            if memo is not None:
+                engine.data_fetcher = MemoFetcher(engine.data_fetcher, memo)
+                known = memo.setdefault("etfs", {})
+                for etf in universe.etfs:
+                    if etf.ticker in known:
+                        etf.__dict__.update(known[etf.ticker])
+                universe.fetch_all_info()
+                for etf in universe.etfs:
+                    known.setdefault(etf.ticker, {k: v for k, v in etf.__dict__.items() if k not in ("ticker", "asset_class")})
+            for etf in universe.etfs:
+                if classes and etf.ticker in classes:
+                    etf.asset_class = classes[etf.ticker]
+            result = engine.run(
+                portfolio=store.load_portfolio(),
+                etf_universe=universe,
+                constraints=build_constraints(settings),
+                optimizer_method=settings["optimizer"],
+                optimizer_params=optimizer_params(settings),
+            )
+        report = to_json_safe(json.loads(ReportGenerator().generate(result, output_format="json")))
+        report["etfs"] = to_json_safe(describe_etfs(universe))
+        return report, engine
+
+    def evaluate(settings: dict[str, Any], classes: dict[str, str], etfs_path: Path, memo: dict[Any, Any]) -> dict[str, Any]:
+        """One trial of a build: the engine's report, its warnings and each holding's share of the risk."""
+        etfs_path.parent.mkdir(parents=True, exist_ok=True)
+        etfs_path.write_text(json.dumps(list(dict.fromkeys(t for s in settings["sleeves"] for t in s["tickers"]))))
+        stage: dict[str, Any] = {"stage": "", "warnings": []}
+        report, engine = analyze(settings, etfs_path, classes, memo, stage)
+        shares: dict[str, float] = {}
+        if report["optimization"]["success"]:
+            weights = {t: w for t, w in report["weights"]["target"].items() if t != "_CASH"}
+            try:
+                returns = engine.data_fetcher.get_returns(list(weights), include_benchmark=False)
+                data = report["data"]
+                if data.get("estimation_start") and data.get("estimation_end"):
+                    returns = returns.loc[data["estimation_start"]:data["estimation_end"]]
+                shares = risk_shares(returns, weights)
+            except Exception:  # risk shares help Claude; the trial stands without them
+                shares = {}
+        return {"report": report, "warnings": stage["warnings"], "risk_shares": shares}
+
     plan_state, agent_state = add_plan_routes(
         app, store, plans, cache, lock, market_factory, claude_command or ["claude"],
-        start_plan_optimization, snapshot,
+        start_plan_optimization, evaluate, snapshot, base_url.rstrip("/"),
     )
 
     def run_analysis(
@@ -236,25 +298,10 @@ def create_app(
         etfs_path: Path | None = None,
         classes: dict[str, str] | None = None,
         plan_id: str | None = None,
+        memo: dict[Any, Any] | None = None,
     ) -> None:
         try:
-            with contextlib.redirect_stdout(_StageWriter(job)):
-                engine = engine_factory(settings)
-                universe = universe_factory(etfs_path or store.etfs_path)
-                for etf in universe.etfs:
-                    if classes and etf.ticker in classes:
-                        etf.asset_class = classes[etf.ticker]
-                result = engine.run(
-                    portfolio=store.load_portfolio(),
-                    etf_universe=universe,
-                    constraints=build_constraints(settings),
-                    optimizer_method=settings["optimizer"],
-                    optimizer_params=optimizer_params(settings),
-                )
-            report = to_json_safe(
-                json.loads(ReportGenerator().generate(result, output_format="json"))
-            )
-            report["etfs"] = to_json_safe(describe_etfs(universe))
+            report, _ = analyze(settings, etfs_path or store.etfs_path, classes, memo, job)
             costs = {c["ticker"]: c["total"] for c in report["costs"]}
             if not report["optimization"]["success"]:
                 verdict = "none"
@@ -421,8 +468,8 @@ def create_app(
                 job.update(status="idle", error=None)
             if plan_id and plans.exists(plan_id):
                 plan = plans.load(plan_id)
-                if plan["step"] in ("allocation", "orders"):
-                    plan["step"] = "parameters"
+                if plan["step"] == "orders":
+                    plan["step"] = "allocation"
                     plans.save(plan)
         return snapshot(plan_id)
 
@@ -478,6 +525,7 @@ def main() -> None:
         Path(args.state),
         plans_path=Path(args.plans) if args.plans else None,
         claude_command=shlex.split(args.claude),
+        base_url=f"http://127.0.0.1:{args.port}",
     )
     url = f"http://127.0.0.1:{args.port}"
     if not args.no_browser:

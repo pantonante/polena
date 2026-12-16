@@ -19,3 +19,6 @@ output/
 # Research reports written by Claude in the repo root; they belong in data/research/
 reports/
 research_notes/
+
+# The bundled build skill, not a build output
+!robo_advisor/research/claude_plugin/skills/build/
