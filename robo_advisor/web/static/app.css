@@ -1280,6 +1280,37 @@ legend + * {
   margin-left: 1.375rem;
 }
 
+/* Track record, and the companies inside the funds */
+
+.track-ideas,
+.companies {
+  table-layout: auto;
+}
+
+.track-ideas .etf-name,
+.companies .etf-name {
+  margin-left: 0;
+  white-space: normal;
+  overflow: visible;
+}
+
+.track-plans .table-wrap + h3 {
+  margin-top: var(--gap-6);
+}
+
+.track-ideas th[scope="row"] {
+  min-width: 16rem;
+}
+
+.track-ideas td {
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.track-ideas th[scope="row"] .etf-name + .etf-name {
+  margin-top: var(--gap-1);
+}
+
 /* Idea list */
 
 .ideas {
@@ -2380,4 +2411,12 @@ legend + * {
 
 .activity .log--warning {
   color: var(--band);
+}
+
+.reopen {
+  margin-top: var(--gap-6);
+}
+
+.reopen .button {
+  margin-top: var(--gap-2);
 }

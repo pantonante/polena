@@ -60,7 +60,7 @@ if prompt.startswith("/polena:ideas"):
     feedback = previous.get("feedback", "")
     ideas = [
         {"title": "Global stocks", "kind": "core", "thesis": "The base.", "tickers": ["EQ1", "EQ2"],
-         "risks": "Recession.", "confidence": "medium",
+         "risks": "Recession.", "invalidation": "Global earnings fall two quarters in a row.", "confidence": "medium",
          "sources": [{"title": "Fed", "url": "https://www.federalreserve.gov/x"}, {"url": "javascript:alert(1)"}]},
         {"title": "Quality bonds", "kind": "core", "thesis": "Ballast.", "tickers": ["bd1"],
          "risks": "Inflation.", "confidence": "medium"},
@@ -71,7 +71,10 @@ if prompt.startswith("/polena:ideas"):
         ideas.append({"title": "Small value", "kind": "tilt", "thesis": "Cheap.", "tickers": ["EQ5"],
                       "risks": "Rates.", "confidence": "low"})
     output = {"summary": f"Focus was: {context['focus'] or 'none'}.", "report": "reports/Polena ideas.md",
-              "ideas": ideas}
+              "ideas": ideas,
+              "checks": [{"id": i["id"], "state": "weakening", "evidence": "Earnings slipped.", "url": "https://example.org/e"}
+                         for i in (context.get("track_record") or {}).get("ideas", []) if i["held"]]
+              + [{"id": "nobody", "state": "broken", "evidence": "x"}]}
 elif prompt.startswith("/polena:build"):
     Path("build.md").write_text("# Build\n\n| Trial | Change |\n|---|---|\n| 1 | start |\n")
     picks = {

@@ -24,6 +24,9 @@ class MarketData(Protocol):
     def info(self, ticker: str) -> dict:
         """Name, category, expense_ratio, total_assets and avg_volume."""
 
+    def holdings(self, ticker: str) -> list[tuple[str, float]]:
+        """The companies a fund holds most of, as (name, weight); empty for bonds and metals."""
+
 
 class YahooMarketData:
     """MarketData from Yahoo Finance."""
@@ -60,3 +63,10 @@ class YahooMarketData:
             "total_assets": etf._total_assets,
             "avg_volume": etf._avg_daily_volume or None,
         }
+
+    def holdings(self, ticker: str) -> list[tuple[str, float]]:
+        fund = yf.Ticker(ticker).funds_data
+        if (fund.asset_classes or {}).get("stockPosition", 0) < 0.5:
+            return []
+        top = fund.top_holdings
+        return [(str(name), float(weight)) for name, weight in zip(top["Name"], top["Holding Percent"])]

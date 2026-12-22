@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from robo_advisor.analytics.luck import edge
 from robo_advisor.analytics.risk_metrics import RiskMetrics
 from robo_advisor.models.constraints import AllocationConstraints
 from robo_advisor.optimization.base import BaseOptimizer, TradingFrictions
@@ -30,6 +31,8 @@ class BacktestResult:
         baseline_metrics: Metrics of the naive mix over the same days: each
             asset class at its target, split equally among its ETFs.
         benchmark_metrics: Metrics of the benchmark over the same days.
+        edge: How sure the lead over the naive mix is (see
+            ``robo_advisor.analytics.luck.edge``); None with too few days.
     """
 
     ran: bool = False
@@ -45,6 +48,7 @@ class BacktestResult:
     strategy_metrics: dict[str, float] = field(default_factory=dict)
     baseline_metrics: dict[str, float] = field(default_factory=dict)
     benchmark_metrics: dict[str, float] = field(default_factory=dict)
+    edge: dict[str, float] | None = None
 
 
 def naive_weights(
@@ -231,5 +235,9 @@ class WalkForwardBacktest:
             baseline_metrics=self.risk_metrics.calculate_all(baseline, benchmark),
             benchmark_metrics=(
                 self.risk_metrics.calculate_all(benchmark) if benchmark is not None else {}
+            ),
+            edge=edge(
+                strategy.to_numpy(), baseline.to_numpy(), cash_daily,
+                self.risk_metrics.trading_days_per_year,
             ),
         )

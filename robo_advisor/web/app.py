@@ -12,18 +12,21 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from robo_advisor.analytics.luck import luck
 from robo_advisor.engine import RebalancingEngine
 from robo_advisor.models.constraints import AllocationConstraints, Sleeve
-from robo_advisor.models.etf_universe import ETFUniverse
+from robo_advisor.models.etf_universe import CATEGORY_TO_ASSET_CLASS, ETFUniverse, _infer_asset_class_from_category
 from robo_advisor.report import ReportGenerator
-from robo_advisor.research import MarketData, YahooMarketData
-from robo_advisor.web.build import MemoFetcher, risk_shares
-from robo_advisor.web.plans import Cache, PlanStore, add_plan_routes, summarize
+from robo_advisor.research import THEMES, MarketData, YahooMarketData
+from robo_advisor.research.lookthrough import Inside, largest_companies
+from robo_advisor.web import track as records
+from robo_advisor.web.build import MemoFetcher, risk_shares, setups_tried
+from robo_advisor.web.plans import Cache, PlanStore, add_plan_routes, now_stamp, summarize
 from robo_advisor.web.store import (
     SettingsError,
     Store,
@@ -91,6 +94,20 @@ def optimizer_params(settings: dict[str, Any]) -> dict[str, Any]:
         "min_expected_return": settings["min_expected_return"],
         "min_tail_observations": settings["cvar_min_tail_obs"],
     }
+
+
+def known_class(category: str | None) -> str | None:
+    """Asset class of a fund category; None, not a guess, when the category does not say."""
+    if not category:
+        return None
+    if category in CATEGORY_TO_ASSET_CLASS:
+        return CATEGORY_TO_ASSET_CLASS[category]
+    text = category.lower()
+    if any(word in text for word in ("government", "treasury", "muni", "inflation-protected")):
+        return "bond"
+    inferred = _infer_asset_class_from_category(category)  # says equity whenever it does not know
+    stocks = ("equity", "stock", "region", "blend", "growth", "value", "emerging markets")
+    return inferred if inferred != "equity" or any(word in text for word in stocks) else None
 
 
 def describe_etfs(universe: ETFUniverse) -> dict[str, dict[str, Any]]:
@@ -185,8 +202,55 @@ def create_app(
     store = Store(portfolio_path, etfs_path, state_path)
     plans = PlanStore(plans_path or Path(state_path).with_name("plans"))
     cache = Cache(Path(state_path).with_name("polena_cache.json"))
+    inside = Inside(Path(state_path).with_name("polena_holdings.json"), market_factory)
+    track_path = Path(state_path).with_name("polena_track.json")
     lock = threading.Lock()
     job: dict[str, Any] = {"status": "idle", "stage": "", "error": None, "warnings": [], "plan": None}
+
+    def class_of(ticker: str) -> str | None:
+        """An ETF's asset class where Claude did not give one, as for an idea that was turned down."""
+        theme = next((t for t in THEMES if ticker in t.etfs), None)
+        if theme:
+            return theme.asset_class
+        category = (cache.load()["etf_info"].get(ticker) or {}).get("category")
+        return known_class(category)
+
+    def synced_track() -> dict[str, Any]:
+        """The track record with every recorded plan in it; called with the lock held."""
+        track = records.load(track_path)
+        load_plan = lambda plan_id: plans.load(plan_id) if plans.exists(plan_id) else None  # noqa: E731
+        if records.sync(track, store.load_state()["history"], store.load_portfolio(), load_plan, class_of):
+            records.save(track_path, track)
+        return track
+
+    def refresh_track() -> None:
+        with lock:
+            track = synced_track()
+            rate = store.load_state()["settings"]["risk_free_rate"]
+        start = records.first_day(track)
+        now = datetime.now()
+        if start is None:
+            return
+        market = market_factory()
+        # Nobody looked up the ETFs of ideas that were turned down.
+        known = cache.load()["etf_info"]
+        found = {t: {**market.info(t), "fetched_at": now_stamp(now)} for t in records.without_yardstick(track) if t not in known}
+        with lock:
+            if found:
+                data = cache.load()
+                data["etf_info"].update(found)
+                cache.save(data)
+            track = synced_track()
+            records.fill_yardsticks(track, class_of)
+            records.save(track_path, track)
+        years = ((now - datetime.fromisoformat(start)).days + 15) / 365
+        prices = market.prices(records.tickers_needed(track), years)
+        if prices.empty:
+            raise RuntimeError("No prices came back. Check the connection.")
+        with lock:  # read again: a session may have been recorded meanwhile
+            track = synced_track()
+            records.compute(track, prices, rate, now)
+            records.save(track_path, track)
 
     def snapshot(plan_id: str | None = None) -> dict[str, Any]:
         # Jobs first: a job says it has finished only after saving its result,
@@ -197,6 +261,7 @@ def create_app(
         portfolio = store.load_portfolio()
         etfs = store.load_etfs()
         return {
+            "track": records.for_page(records.load(track_path), datetime.now(), state["history"]),
             "settings": state["settings"],
             "etfs": etfs,
             "portfolio": portfolio.to_dict(),
@@ -290,7 +355,7 @@ def create_app(
 
     plan_state, agent_state = add_plan_routes(
         app, store, plans, cache, lock, market_factory, claude_command or ["claude"],
-        start_plan_optimization, evaluate, snapshot, base_url.rstrip("/"),
+        start_plan_optimization, evaluate, snapshot, base_url.rstrip("/"), inside, track_path, refresh_track,
     )
 
     def run_analysis(
@@ -309,6 +374,16 @@ def create_app(
                 verdict = "rebalance"
             else:
                 verdict = "hold"
+
+            companies = None
+            if plan_id and verdict != "none":
+                job["stage"] = "Looking inside the ETFs"
+                weights = {side: {t: w for t, w in report["weights"][side].items() if t != "_CASH"} for side in ("current", "target")}
+                try:
+                    funds = inside.get(list(dict.fromkeys([*weights["target"], *weights["current"]])))
+                    companies = {side: largest_companies(w, funds) for side, w in weights.items()}
+                except Exception:  # the allocation stands without it
+                    companies = None
 
             with lock:
                 state = store.load_state()
@@ -342,6 +417,11 @@ def create_app(
                 if plan_id:
                     plan = plans.load(plan_id)
                     plan["allocation"] = {k: v for k, v in state["session"].items() if k != "orders"}
+                    plan["allocation"]["luck"] = luck((report.get("backtest") or {}).get("edge"), max(setups_tried(plan), 1))
+                    plan["allocation"]["companies"] = companies
+                    # The first build, before the owner's vetoes and changes, is followed next to the final one.
+                    if verdict != "none" and "first_target" not in plan and not plan.get("recorded_parts"):
+                        plan["first_target"] = report["weights"]["target"]
                     plans.save(plan)
             job.update(status="idle", stage="", error=None)
         except Exception as error:  # the owner needs the reason, whatever it is
@@ -442,20 +522,35 @@ def create_app(
         return snapshot()
 
     @app.post("/api/session/record")
-    def record_session() -> dict[str, Any]:
+    def record_session(raw: dict[str, Any] | None = Body(None)) -> dict[str, Any]:
+        keep_rest = bool((raw or {}).get("keep_rest"))
         with lock:
             state = store.load_state()
             plan_id = (state["session"] or {}).get("plan")
+            before = store.load_portfolio()
+            track = synced_track()  # earlier sessions first, while the holdings still match them
             try:
-                entry = store.record_session(state)
+                entry = store.record_session(state, keep_rest=keep_rest)
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
-            if plan_id and plans.exists(plan_id):
+            records.add_point(track, entry["date"], plan_id, before, store.load_portfolio())
+            records.save(track_path, track)
+            synced_track()
+            if state["session"] is None and plan_id and plans.exists(plan_id):
                 plan = plans.load(plan_id)
                 plan["step"] = "done"
                 plan["recorded"] = entry["date"]
                 plans.save(plan)
         return snapshot(plan_id)
+
+    @app.post("/api/track/refresh")
+    def post_track() -> dict[str, Any]:
+        """Measure past ideas and portfolios with today's prices."""
+        try:
+            refresh_track()
+        except Exception as error:
+            raise HTTPException(status_code=502, detail=str(error) or type(error).__name__) from error
+        return snapshot()
 
     @app.delete("/api/session")
     def discard_session() -> dict[str, Any]:

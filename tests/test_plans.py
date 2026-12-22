@@ -174,6 +174,45 @@ def test_a_plan_goes_from_research_to_recorded_orders(app):
     assert client.post(f"/api/plans/{pid}/build", json={}).status_code == 409
 
 
+def test_part_of_the_orders_can_be_recorded_and_a_recorded_plan_reopened(app):
+    client, tmp_path, market = app
+    pid = _to_allocation(client)
+    client.post(f"/api/plans/{pid}/step", json={"step": "orders"})
+    orders = client.get(f"/api/state?plan={pid}").json()["session"]["orders"]
+    assert len(orders) >= 3
+    assert client.post("/api/session/record", json={"keep_rest": True}).status_code == 422  # nothing ticked
+
+    # Place one, keep the rest open: holdings change, the plan stays at its orders.
+    client.patch(f"/api/session/orders/{orders[0]['ticker']}", json={"placed": True})
+    state = client.post("/api/session/record", json={"keep_rest": True}).json()
+    entry = state["history"][-1]
+    assert [o["ticker"] for o in entry["placed"]] == [orders[0]["ticker"]]
+    assert entry["skipped"] == [] and entry["still_open"] == [o["ticker"] for o in orders[1:]]
+    assert [o["ticker"] for o in state["session"]["orders"]] == entry["still_open"]
+    assert state["session"]["recorded_part"] == entry["date"]
+    assert state["plan"]["step"] == "orders"
+    held = {h["ticker"] for h in json.loads((tmp_path / "portfolio.json").read_text())["holdings"]}
+    assert orders[0]["ticker"] in held
+
+    # Close it with one more placed: the plan is done.
+    client.patch(f"/api/session/orders/{orders[1]['ticker']}", json={"placed": True})
+    state = client.post("/api/session/record", json={}).json()
+    assert state["session"] is None and state["plan"]["step"] == "done"
+    assert state["history"][-1]["skipped"] == [o["ticker"] for o in orders[2:]]
+    assert client.post(f"/api/plans/{pid}/build/run").status_code == 409
+
+    # Reopened, Claude's setup runs on the holdings as they are now.
+    assert client.post(f"/api/plans/{pid}/reopen").status_code == 202
+    state = _wait(client, pid)
+    plan = state["plan"]
+    assert plan["step"] == "allocation" and plan["recorded"] is None and len(plan["recorded_parts"]) == 1
+    assert state["session"]["plan"] == pid
+    current = state["session"]["result"]["weights"]["current"]
+    assert current[orders[0]["ticker"]] > 0 and current[orders[1]["ticker"]] > 0  # starts from what was bought
+    assert len(state["history"]) == 2  # what was recorded stays recorded
+    assert client.post(f"/api/plans/{pid}/reopen").status_code == 409  # already open
+
+
 def _to_limits(client):
     """A plan with every idea selected, at the limits step."""
     pid = _plan(client)["id"]
@@ -564,3 +603,34 @@ def test_freshness_window():
     assert is_fresh("2026-11-21T12:00:01", now)
     assert not is_fresh("2026-11-20T12:00:00", now)
     assert not is_fresh(None, now)
+
+
+def test_recorded_plans_are_followed_and_read_by_the_next_research(app):
+    client, tmp_path, market = app
+    pid = _to_allocation(client)
+    state = client.get(f"/api/state?plan={pid}").json()
+    assert not state["track"]["stale"] and state["track"]["plans"] == []
+    # Apex sits in EQ1 and EQ2; the page shows it once, added up.
+    apex = state["plan"]["allocation"]["companies"]["target"]["companies"][0]
+    assert apex["name"] == "Apex Inc" and set(apex["through"]) == {"EQ1", "EQ2"}
+
+    client.post(f"/api/plans/{pid}/step", json={"step": "orders"})
+    for order in state["session"]["orders"]:
+        client.patch(f"/api/session/orders/{order['ticker']}", json={"placed": True})
+    state = client.post("/api/session/record", json={}).json()
+    track = state["track"]
+    assert track["stale"] and track["latest"] == pid
+    core = track["plans"][0]["ideas"][0]
+    assert core["title"] == "Global stocks" and core["taken"] and core["invalidation"].startswith("Global earnings")
+    point = json.loads((tmp_path / "polena_track.json").read_text())["points"][0]
+    assert point["before"]["shares"] == {"EQ1": 10} and len(point["after"]["shares"]) > 3
+    assert not client.post("/api/track/refresh").json()["track"]["stale"]
+
+    # The next research is told, and its checks land on the ideas that are held.
+    second = _plan(client)["id"]
+    client.post(f"/api/plans/{second}/research", json={})
+    state = _wait(client, second)
+    context = json.loads((Path(state["plan"]["runs"]["research"]["folder"]) / "context.json").read_text())
+    assert [i["title"] for i in context["track_record"]["ideas"] if i["held"]][0] == "Global stocks"
+    ideas = state["track"]["plans"][0]["ideas"]
+    assert ideas[0]["checks"][-1]["state"] == "weakening"

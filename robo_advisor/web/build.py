@@ -39,8 +39,10 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from robo_advisor.analytics.luck import luck
 from robo_advisor.research import MarketData, score_candidates
 from robo_advisor.research.agent import ASSET_CLASSES, KINDS, METHODS, SETUP_SCHEMA, SEVERITIES
+from robo_advisor.research.lookthrough import largest_companies, shared
 from robo_advisor.web.store import DEFAULT_SETTINGS, SettingsError, clean_tickers, validate_settings
 
 # The owner's: Claude may tighten some of these for a trial, never loosen them.
@@ -379,14 +381,32 @@ def _r(value: Any, digits: int = 4) -> Any:
     return round(value, digits) if isinstance(value, float) and math.isfinite(value) else value
 
 
+def setups_tried(plan: dict[str, Any], current: dict[str, Any] | None = None) -> int:
+    """Different setups that gave a portfolio, over the plan's last two builds.
+
+    Args:
+        plan: The plan.
+        current: A setup being tried that is not in the plan's trials yet.
+    """
+    tried = [
+        t["setup"] for build in (plan.get("build_previous"), plan.get("build")) if build
+        for t in build.get("trials", []) if t.get("solved") and t.get("setup")
+    ]
+    return len({json.dumps(s, sort_keys=True) for s in [*tried, *([current] if current else [])]})
+
+
 def summarize_trial(
     report: dict[str, Any],
     setup: Setup,
     plan: dict[str, Any],
     warnings: list[str],
     shares: dict[str, float],
+    funds: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """What Claude reads after a trial: shares of the portfolio, never dollar amounts."""
+    """What Claude reads after a trial: shares of the portfolio, never dollar amounts.
+
+    ``funds`` is what the ETFs hold inside, for the largest companies.
+    """
     p = plan["parameters"]
     summary = report["summary"]
     value = summary.get("portfolio_value") or 0
@@ -487,6 +507,7 @@ def summarize_trial(
             "effective_positions": _r(1 / hhi, 1) if hhi else None,
             "largest_risk_share": max(shares.values()) if shares else None,
         },
+        "largest_companies": largest_companies({t: w for t, w in target.items() if t != "_CASH"}, funds or {}, 5),
         "metrics": {
             "current": {k: _r(metrics["current"].get(k)) for k in keep},
             "proposed": {k: _r(metrics["projected"].get(k)) for k in keep},
@@ -513,6 +534,13 @@ def summarize_trial(
                 for name in ("strategy", "naive_mix", "benchmark")
             },
         }
+        found = backtest.get("edge")
+        if found:
+            out["backtest"]["lead_over_naive"] = {
+                "sharpe_range_95": [_r(found["sharpe_low"], 2), _r(found["sharpe_high"], 2)],
+                "chance_ahead": _r(found["chance_ahead"], 2),
+                **{k: _r(v, 2) for k, v in (luck(found, setups_tried(plan, setup.normalized)) or {}).items()},
+            }
     return out
 
 
@@ -672,6 +700,7 @@ def apply_request(plan: dict[str, Any], request: dict[str, Any]) -> None:
             "thesis": change["thesis"],
             "hints": [],
             "risks": "",
+            "invalidation": "",
             "confidence": None,
             "sources": [],
             "status": "selected",
@@ -725,7 +754,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Polena's facts on candidate ETFs: fee, fund size, dollars traded a day, years of history, "
             "volatility, one-year return, a score (cost 35%, size 25%, trading 20%, history 20%), flags, "
-            "and every pair among them and the owner's holdings whose daily returns correlate above 0.85. "
+            "every pair among them and the owner's holdings whose daily returns correlate above 0.85, and "
+            "every pair that owns the same companies (shared_companies: overlap is the part of both funds in "
+            "the same companies; at_least means only the largest holdings are known). "
             "Use it before trying ETFs you are unsure of."
         ),
         "inputSchema": {
@@ -738,7 +769,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "optimize",
         "description": (
             "Run Polena's optimizer on one setup and get the result back: weights per ETF, per idea and per "
-            "asset class with each one's share of the risk, concentration, the limits that bind, the "
+            "asset class with each one's share of the risk, concentration, the companies the portfolio owns most "
+            "of through all its funds, the limits that bind, the "
             "in-sample estimates and metrics, trades and their cost as shares of the portfolio, and the "
             "walk-forward backtest when backtest is true (slower; at most "
             f"{MAX_BACKTESTS} per build). A setup that breaks or loosens an owner's limit is refused with "
@@ -824,7 +856,7 @@ class BuildRun:
         market: Market data for fund facts.
         facts_cache: Reads and stores fund details shared between plans.
         held: The tickers the owner holds.
-        min_history_days: For the fund facts.
+        inside: Gives what funds hold inside, by ticker.
     """
 
     def __init__(
@@ -837,6 +869,7 @@ class BuildRun:
         market: Callable[[], MarketData],
         facts_cache: Callable[[list[str], MarketData], dict[str, dict[str, Any]]],
         held: list[str],
+        inside: Callable[[list[str]], dict[str, dict[str, Any]]] = lambda tickers: {},
     ) -> None:
         self.plan_id = plan_id
         self.token = secrets.token_hex(16)
@@ -847,6 +880,8 @@ class BuildRun:
         self.market = market
         self.facts_cache = facts_cache
         self.held = held
+        self.inside = inside
+        self.funds: dict[str, dict[str, Any] | None] = {}  # what funds hold; None when it could not be read
         self.memo: dict[Any, Any] = {}
         self.trials = 0
         self.backtests = 0
@@ -869,6 +904,17 @@ class BuildRun:
             return "Refused: " + " ".join(f"- {p}" for p in error.problems), True
         except Exception as error:  # Claude needs the reason to try something else
             return f"Failed: {error or type(error).__name__}", True
+
+    def _funds(self, tickers: list[str]) -> dict[str, dict[str, Any]]:
+        """What funds hold inside, asked for once a build; a trial never fails for lack of it."""
+        missing = [t for t in dict.fromkeys(tickers) if t not in self.funds]
+        if missing:
+            try:
+                found = self.inside(missing)
+            except Exception:
+                found = {}
+            self.funds.update({t: found.get(t) for t in missing})
+        return {t: self.funds[t] for t in tickers if self.funds[t]}
 
     def fund_facts(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -903,6 +949,7 @@ class BuildRun:
 
         self.update(keep)
         return {"facts": facts, "alike": sorted(pairs, key=lambda p: -p["correlation"]),
+                "shared_companies": shared(self._funds(pool), tickers)[:20],
                 "note": "correlation_core is against SPY."}
 
     def optimize(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -930,7 +977,10 @@ class BuildRun:
             except Exception as error:
                 self._record(trial_row(n, note, setup, None, str(error) or type(error).__name__), setup)
                 raise
-            result = summarize_trial(outcome["report"], setup, plan, outcome["warnings"], outcome["risk_shares"])
+            result = summarize_trial(
+                outcome["report"], setup, plan, outcome["warnings"], outcome["risk_shares"],
+                self._funds([*setup.tickers, *self.held]),
+            )
             result = {"trial": n, **result}
             folder = self.folder / "trials"
             folder.mkdir(parents=True, exist_ok=True)
@@ -1038,7 +1088,7 @@ def build_context(
             "regime": (signals_brief.get("regime") or {}).get("summary") if signals_brief.get("regime") else None,
         },
         "ideas": [
-            {k: i.get(k) for k in ("id", "title", "kind", "thesis", "risks", "hints", "confidence", "feedback", "min", "max")}
+            {k: i.get(k) for k in ("id", "title", "kind", "thesis", "risks", "invalidation", "hints", "confidence", "feedback", "min", "max")}
             for i in selected(plan)
         ],
         "limits": {

@@ -73,7 +73,7 @@ IDEAS_SCHEMA: dict[str, Any] = {
             "maxItems": 8,
             "items": {
                 "type": "object",
-                "required": ["title", "kind", "thesis", "tickers", "risks", "confidence"],
+                "required": ["title", "kind", "thesis", "tickers", "risks", "invalidation", "confidence"],
                 "properties": {
                     "title": {"type": "string", "maxLength": 80},
                     "kind": {"enum": list(KINDS)},
@@ -81,6 +81,10 @@ IDEAS_SCHEMA: dict[str, Any] = {
                     "tickers": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6},
                     "max_weight": {"type": "number", "minimum": 0, "maximum": 1},
                     "risks": {"type": "string", "maxLength": 1200},
+                    "invalidation": {
+                        "type": "string", "maxLength": 400,
+                        "description": "One observable fact, with a figure and a date where possible, that would prove the idea wrong.",
+                    },
                     "confidence": {"enum": list(CONFIDENCE)},
                     "sources": {
                         "type": "array",
@@ -91,6 +95,21 @@ IDEAS_SCHEMA: dict[str, Any] = {
                             "properties": {"title": {"type": "string"}, "url": {"type": "string"}},
                         },
                     },
+                },
+            },
+        },
+        "checks": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "For each idea in track_record that is held: whether it still holds.",
+            "items": {
+                "type": "object",
+                "required": ["id", "state", "evidence"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "state": {"enum": ["holding", "weakening", "broken", "unknown"]},
+                    "evidence": {"type": "string", "maxLength": 600},
+                    "url": {"type": "string"},
                 },
             },
         },

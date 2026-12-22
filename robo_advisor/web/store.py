@@ -433,12 +433,17 @@ class Store:
         self.portfolio_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(self.portfolio_path, json.dumps(portfolio.to_dict(), indent=2) + "\n")
 
-    def record_session(self, state: dict[str, Any], today: date | None = None) -> dict[str, Any]:
-        """Close the open session: update holdings and add it to the history.
+    def record_session(
+        self, state: dict[str, Any], today: date | None = None, keep_rest: bool = False
+    ) -> dict[str, Any]:
+        """Record the placed orders: update holdings and add them to the history.
 
         Args:
             state: Current state with an open session.
             today: Date to record; defaults to the current date.
+            keep_rest: Keep the session open with the orders not yet placed,
+                to place and record later (sell first, buy once it settles).
+                Otherwise the session closes and they are recorded as skipped.
 
         Returns:
             The history entry that was added.
@@ -451,6 +456,11 @@ class Store:
             raise ValueError("There is no open session to record.")
 
         orders = session["orders"]
+        rest = [o for o in orders if not o.get("placed")]
+        if keep_rest and not rest:
+            keep_rest = False
+        if keep_rest and len(rest) == len(orders):
+            raise ValueError("Tick the orders you placed first; nothing would be recorded.")
         before = self.load_portfolio()
         after = apply_fills(before, orders)
 
@@ -473,13 +483,14 @@ class Store:
                 }
                 for o in placed
             ],
-            "skipped": [o["ticker"] for o in orders if not o.get("placed")],
+            "skipped": [] if keep_rest else [o["ticker"] for o in rest],
+            "still_open": [o["ticker"] for o in rest] if keep_rest else [],
             "traded_value": sum(o["fill_shares"] * o["fill_price"] for o in placed),
             "cash_after": after.cash,
         }
 
         self.save_portfolio(after)
         state["history"].append(entry)
-        state["session"] = None
+        state["session"] = {**session, "orders": rest, "recorded_part": entry["date"]} if keep_rest else None
         self.save_state(state)
         return entry

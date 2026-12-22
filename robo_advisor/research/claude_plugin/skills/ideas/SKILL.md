@@ -35,6 +35,13 @@ reasonable choice and say what you chose in the summary.
   selected ideas unless the feedback says otherwise, drop the rejected ones,
   and rework the undecided ones.
 - `skills`: installed skills the owner picked for this run.
+- `track_record`: what came of earlier plans, or null. `ideas` lists past
+  ideas, those the owner took and those turned down, with their ETFs'
+  return since the plan was recorded, the return of a broad fund of the same
+  asset class (`yardstick`), the difference (`excess`), reviews at 3, 6 and
+  12 months, and `invalidation`, the fact that was to prove the idea wrong.
+  `held` marks the ideas in the portfolio now. `portfolios` compares the
+  owner's portfolio with the alternatives it could have been.
 
 ## Steps
 
@@ -50,7 +57,12 @@ reasonable choice and say what you chose in the summary.
    and to prefer primary sources (central banks, statistics offices, fund
    issuers) and dated figures. On a revision, research only what the
    feedback opens up and reuse the rest of the previous round.
-4. Write the ideas:
+4. If `track_record` has ideas with `held` true, check each against its
+   `invalidation` (or its thesis, when that is empty) with current evidence,
+   and answer in `checks`: its `id`, a `state` (holding, weakening, broken,
+   or unknown when you found nothing solid), the `evidence` with its figure
+   and date, and a `url`. Judge the reason for the idea, not its return.
+5. Write the ideas:
    - One or two **core** ideas: the broad, cheap base the portfolio is
      built on, covering every asset class in the target weights (for
      example global equities and high-quality bonds). Say how the macro
@@ -58,9 +70,9 @@ reasonable choice and say what you chose in the summary.
    - Up to six **tilt** ideas: smaller positions on a trend. Mix ideas that
      add return with ideas that cut risk; "hold more short Treasuries" is a
      valid idea.
-5. For each idea, give two to five US-listed ETFs that could express it, as
+6. For each idea, give two to five US-listed ETFs that could express it, as
    hints for the ETF step.
-6. Reply with the structured output only.
+7. Reply with the structured output only.
 
 ## Rules for ideas
 
@@ -75,6 +87,15 @@ reasonable choice and say what you chose in the summary.
   matter over the horizon, and what the ETF would capture. At most 1000
   characters. No hype, no certainty, no advice addressed to the reader.
 - `risks` names what would make the idea wrong and what would show it early.
+- `invalidation` is one observable fact that would prove the idea wrong,
+  stated so that anyone can check it later: a published figure, a level and a
+  time ("core PCE inflation below 2% for three months running"). Never a fall
+  in the ETF's own price. At most 400 characters.
+- Use `track_record` with care. A few months of returns are mostly noise: do
+  not repeat an idea because it went up or drop one because it went down. An
+  idea whose check is broken does not come back without new evidence. If
+  several ideas of one kind have lagged their yardstick at 12 months, say so
+  in the summary and lower your confidence in that kind.
 - `sources` lists two to five of the most useful sources, with their URLs.
 - `confidence` is low, medium or high and reflects the evidence, not
   enthusiasm. Most tilts are medium or low.

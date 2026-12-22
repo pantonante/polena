@@ -357,6 +357,7 @@ class ReportGenerator:
             "strategy": backtest.strategy_metrics,
             "naive_mix": backtest.baseline_metrics,
             "benchmark": backtest.benchmark_metrics,
+            "edge": backtest.edge,
         }
 
     def _backtest_rows(self, result: RebalancingResult) -> list[tuple[str, str, str, str]]:
@@ -401,10 +402,19 @@ class ReportGenerator:
         strategy = backtest.strategy_metrics.get("sharpe_ratio", 0.0)
         naive = backtest.baseline_metrics.get("sharpe_ratio", 0.0)
         verdict = "ahead of" if strategy > naive else "behind"
-        return [
+        lines = [
             f"Out of sample, this strategy's Sharpe ratio was {strategy:.3f}, "
             f"{verdict} {naive:.3f} for a naive mix of the same ETFs."
         ]
+        edge = backtest.edge
+        if edge:
+            sure = edge["sharpe_low"] > 0 or edge["sharpe_high"] < 0
+            lines.append(
+                f"The 95% range of that difference is {edge['sharpe_low']:+.2f} to "
+                f"{edge['sharpe_high']:+.2f}, "
+                + ("so it is unlikely to be chance alone." if sure else "so it could be chance.")
+            )
+        return lines
 
     def _backtest_markdown(self, result: RebalancingResult) -> list[str]:
         """Backtest section of the markdown report."""

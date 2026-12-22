@@ -121,9 +121,13 @@ you can close the page and resume the plan later from **Plans**.
    with your reason for Claude. Changing your limits afterwards marks the
    build as out of date.
 5. **Orders.** Buy and sell: tick each order once it is filled, correcting
-   shares or price if they differed, then *Record session*. Recording rewrites
-   the portfolio file with the new holdings, cost basis and cash, and closes
-   the plan.
+   shares or price if they differed, then record. Recording rewrites the
+   portfolio file with the new holdings, cost basis and cash. With some
+   orders still unticked you choose: keep them open to place and record later
+   (sell first, buy once the sales settle), or close the plan and drop them.
+   A closed plan can be reopened from its page or from **History**: what was
+   recorded stays recorded, and Claude's setup runs again on the holdings as
+   they are now, so the new orders are what is left to do, at today's prices.
 
 Editing an earlier step moves the plan back to it: later results stay visible
 but must be redone (for example, a changed note on an idea marks the build as
@@ -136,6 +140,8 @@ research of the last 15 days without running Claude again.
 data/
 ├── polena_state.json     # last parameters, open order list, history (--state)
 ├── polena_cache.json     # signals, fund facts, skill list: reused for 15 days
+├── polena_holdings.json  # what each ETF holds inside: reused for 15 days
+├── polena_track.json     # the track record: past ideas, reviews, holdings at each session
 └── plans/<date-time>/    # one folder per plan (--plans)
     ├── plan.json         # every step's choices and results
     ├── etfs.json         # the ETF list of the final allocation
@@ -145,6 +151,47 @@ data/
 ```
 
 The `--etfs` file is not used by the plans; the command line keeps using it.
+
+### Track record
+
+Once a plan is recorded, **Track record** follows it. The optimizer never uses
+any of this: a few months of returns are mostly noise and must not steer the
+weights. The next research reads it.
+
+- **Ideas.** The return of each idea's ETFs since the plan was recorded, against
+  a broad fund of the same asset class (VT, BND, VNQ, DBC or BIL), now and at 3,
+  6 and 12 months. A review is written once and never changed. Ideas you turned
+  down are followed too. Each new idea names the fact that would prove it wrong,
+  and the next research checks that fact for the ideas you hold.
+- **Portfolios.** Yours, next to the build with every order placed, Claude's
+  first build before your changes (when it differs), the naive mix of the same
+  ETFs, and no trades at all. All start from the same holdings. The spread is
+  counted; taxes and money you add or withdraw are not.
+
+Plans recorded before this existed are added from their folders and the history.
+
+### Could the backtest be luck?
+
+The backtest gives a 95% range for the strategy's lead over the naive mix, from
+resampling blocks of 21 days, and the chance that the lead is more than the best
+of as many lucky setups as Claude tried (the deflated Sharpe ratio, applied to
+the daily lead). It counts the different setups of the plan's last two builds
+and treats them as independent, which leans towards caution. Claude is told not
+to pick a setup by its backtest when the range includes zero. The optimizer
+still sets the weights.
+
+### What the ETFs hold inside
+
+Claude sees which candidate ETFs own the same companies, and the Allocation step
+lists the largest companies across all funds. By default this comes from Yahoo,
+which lists only the ten largest holdings of each fund, so figures are "at
+least". For whole portfolios from the funds' SEC filings (about two months old),
+start Polena with a contact, which the SEC requires and receives with each
+request:
+
+```bash
+POLENA_SEC_CONTACT="Your Name you@example.com" just web
+```
 
 ### Claude Code under the hood
 

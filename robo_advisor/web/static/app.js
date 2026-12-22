@@ -51,6 +51,7 @@ const signedPct = (value) => {
   return `${value > 0 ? "+" : "−"}${text}%`;
 };
 const ratio = (value) => (value == null ? "n/a" : value.toFixed(2));
+const signedRatio = (value) => `${value < 0 ? "−" : "+"}${Math.abs(value).toFixed(2)}`;
 const shares = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(4).replace(/0+$/, ""));
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -430,11 +431,20 @@ function tally(session) {
       </div></div>`;
   }
   const left = orders.length - placed.length;
+  const part = session.recorded_part ? ` Orders placed earlier were recorded on ${fmtDate(session.recorded_part)}.` : "";
+  if (left && placed.length) {
+    return `<div class="tally" id="tally">
+      <p>${placed.length} of ${orders.length} placed<span>Recording updates your holdings with the ticked orders. Keep the other ${plural(left, "order")} open to place them later, for example once your sales settle, or close the plan and drop them.${esc(part)}</span></p>
+      <div class="actions">
+        <button class="button button--quiet" data-action="record" data-close="1">Record and close the plan</button>
+        <button class="button button--primary" data-action="record" data-keep="1">Record ${plural(placed.length, "order")}, keep ${left} open</button>
+      </div>${problem}</div>`;
+  }
   const detail = left
-    ? `Tick each order once it is filled at your broker. ${plural(left, "order")} not ticked will be recorded as skipped.`
-    : "Every order is ticked. Recording updates your holdings file.";
+    ? `Tick each order once it is filled at your broker. Recording now closes the plan with ${plural(left, "order")} skipped.`
+    : "Every order is ticked. Recording updates your holdings file and closes the plan.";
   return `<div class="tally" id="tally">
-    <p>${placed.length} of ${orders.length} placed<span>${esc(detail)}</span></p>
+    <p>${placed.length} of ${orders.length} placed<span>${esc(detail + part)}</span></p>
     <div class="actions">
       <button class="button button--quiet" data-action="discard">Discard</button>
       <button class="button button--primary" data-action="record">Record session</button>
@@ -473,6 +483,28 @@ function portfolioSection(result) {
       <tbody>${rows}</tbody></table></div>`;
 }
 
+/* The companies owned most through all the funds. */
+function companiesSection(companies) {
+  const mine = companies && companies.target;
+  if (!mine) return "";
+  const now = Object.fromEntries(((companies.current || {}).companies || []).map((c) => [c.name, c.weight]));
+  const rows = mine.companies
+    .map(
+      (c) => `<tr><th scope="row">${esc(c.name)}<span class="etf-name">${Object.entries(c.through)
+        .map(([t, w]) => `${esc(t)} ${pct(w, 2)}`)
+        .join(", ")}</span></th><td class="num">${now[c.name] == null ? '<span class="muted">not in the top ten</span>' : pct(now[c.name], 2)}</td><td class="num">${pct(c.weight, 2)}</td></tr>`
+    )
+    .join("");
+  const source = mine.at_least
+    ? "Yahoo lists only each fund's ten largest holdings, so read every figure as at least that much."
+    : `From the funds' SEC filings${mine.as_of ? `, the oldest as of ${esc(fmtDate(mine.as_of))}` : ""}.`;
+  return `<h2>Largest companies inside</h2>
+    <p class="section-note">What the portfolio owns through all its ETFs together, so a company held by a core fund and a tilt is counted once, in full. ${source}</p>
+    <div class="table-wrap"><table class="companies">
+      <thead><tr><th scope="col">Company, and through which ETFs</th><th scope="col" class="num">Now</th><th scope="col" class="num">Proposed</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+}
+
 const BACKTEST_ROWS = [
   ["annualized_return", "Annual return", pct],
   ["annualized_volatility", "Volatility", pct],
@@ -480,7 +512,23 @@ const BACKTEST_ROWS = [
   ["max_drawdown", "Largest drawdown", pct],
 ];
 
-function backtestSection(result) {
+/* How sure the lead over the naive mix is, given chance and how many setups were tried. */
+function leadNote(edge, luck) {
+  if (!edge) return "";
+  const range = `${signedRatio(edge.sharpe_low)} to ${signedRatio(edge.sharpe_high)}`;
+  const reading =
+    edge.sharpe_low > 0
+      ? "The lead over the naive mix is larger than chance alone would explain in this period."
+      : edge.sharpe_high < 0
+        ? "The strategy trailed the naive mix by more than chance alone would explain in this period."
+        : "The range includes zero, so this period cannot tell the two apart. That is usual with a few years of data.";
+  const tried = luck
+    ? ` Claude tried ${plural(luck.tries, "setup")}${luck.tries > 1 ? ", and the best of many looks good by luck alone" : ""}: the chance that the strategy's return lead is more than that is ${pct(luck.chance_real, 0)}. 95% is the usual bar.`
+    : "";
+  return `<p class="section-note"><strong>Could it be luck?</strong> The difference in Sharpe ratio has a 95% range of ${range}. ${reading}${tried}</p>`;
+}
+
+function backtestSection(result, luck = null) {
   const b = result.backtest;
   if (!b) {
     return `<h2>Out-of-sample backtest</h2><p class="section-note">Switched off in the settings, so there is no evidence here beyond the in-sample figures above.</p>`;
@@ -499,8 +547,8 @@ function backtestSection(result) {
     mine == null || naive == null
       ? ""
       : mine > naive
-        ? "On this evidence the strategy did better than simply splitting the money across the same ETFs."
-        : "On this evidence the strategy did no better than simply splitting the money across the same ETFs.";
+        ? "Its Sharpe ratio was higher than from simply splitting the money across the same ETFs."
+        : "Its Sharpe ratio was no higher than from simply splitting the money across the same ETFs.";
   return `<h2>Out-of-sample backtest</h2>
     <p class="section-note">How this strategy would have done if followed from ${esc(fmtDate(b.start))} to ${esc(fmtDate(b.end))} (${b.days} trading days), re-optimizing every ${b.rebalance_days} days with only the data available at the time. ${verdict}</p>
     <div class="table-wrap"><table>
@@ -508,6 +556,7 @@ function backtestSection(result) {
       <tbody>${rows}
         <tr><th scope="row">Turnover per rebalance</th><td class="num">${pct(b.average_turnover)}</td><td class="num muted">n/a</td><td class="num muted">n/a</td></tr>
       </tbody></table></div>
+    ${leadNote(b.edge, luck)}
     ${b.message ? `<p class="section-note">${esc(b.message)}</p>` : ""}`;
 }
 
@@ -607,6 +656,11 @@ function renderSession() {
 
 /* ---------- History ---------- */
 
+function reopenBlock(planId) {
+  return `<div class="reopen"><p class="section-note">Not done trading? Reopen the plan. What you recorded stays recorded; Claude's setup runs again on your holdings as they are now, so the new orders are what is left to do, at today's prices.</p>
+    <button class="button" data-action="plan-reopen" data-plan="${esc(planId)}">Reopen the plan</button></div>`;
+}
+
 function renderHistory() {
   const history = [...S.history].reverse();
   if (!history.length) {
@@ -631,13 +685,97 @@ function renderHistory() {
         : "";
       const skipped = entry.skipped.length ? `<p class="muted">Skipped: ${esc(entry.skipped.join(", "))}.</p>` : "";
       const reasons = entry.reasons.length ? `<p>${esc(entry.reasons.join(" "))}</p>` : "";
-      const plan = entry.plan ? `<p><a href="#plan/${esc(entry.plan)}/orders">Open the plan</a></p>` : "";
+      const open = entry.still_open && entry.still_open.length ? `<p class="muted">Left open to place later: ${esc(entry.still_open.join(", "))}.</p>` : "";
+      const recorded = S.plans.find((p) => p.id === entry.plan && p.step === "done");
+      const last = history.find((h) => h.plan === entry.plan) === entry;
+      const plan = entry.plan
+        ? `<p><a href="#plan/${esc(entry.plan)}/orders">Open the plan</a></p>${recorded && last ? reopenBlock(entry.plan) : ""}`
+        : "";
       return `<details ${index === 0 ? "open" : ""}><summary>${esc(fmtDate(entry.date))}<span>${esc(outcome)}</span></summary><div>
         <p>${esc(STRATEGIES[entry.optimizer] || entry.optimizer)} on a ${moneyWhole.format(entry.portfolio_value)} portfolio. Drift before the session ${pct(entry.drift)}; cash afterwards ${money.format(entry.cash_after)}.</p>
-        ${reasons}${table}${skipped}${plan}</div></details>`;
+        ${reasons}${table}${skipped}${open}${plan}</div></details>`;
     })
     .join("");
   return `<div class="sheet"><h1>History</h1><div>${items}</div></div>`;
+}
+
+/* ---------- Track record ---------- */
+
+const CHECK_STATES = { holding: "Still holds", weakening: "Weakening", broken: "Broken", unknown: "No evidence found" };
+
+function trackIdeas(plan, horizons, latest) {
+  const cell = (m) =>
+    m ? `${signedPct(m.return)}<span class="etf-name">${m.excess == null ? "no comparison" : `${signedPct(m.excess)} against ${signedPct(m.yardstick)}`}</span>` : '<span class="muted">not yet</span>';
+  const row = (i) => {
+    const check = i.checks[i.checks.length - 1];
+    const reason = i.invalidation ? `<span class="etf-name">Drop it if: ${esc(i.invalidation)}</span>` : "";
+    const found = check
+      ? `<span class="etf-name"><strong>${CHECK_STATES[check.state]}</strong>, ${esc(fmtDate(check.at))}. ${esc(check.evidence)}${check.url ? ` <a href="${esc(check.url)}" target="_blank" rel="noopener noreferrer">Source</a>` : ""}</span>`
+      : "";
+    return `<tr><th scope="row">${esc(i.title)}<span class="etf-name">${KIND[i.kind] || ""}${i.taken ? `, ${pct(i.weight)} of the portfolio` : ""} · ${esc(Object.keys(i.basket).join(", "))}</span>${reason}${found}</th>
+      <td class="num">${cell(i.to_date)}</td>${horizons.map((h) => `<td class="num">${cell(i.reviews[h])}</td>`).join("")}</tr>`;
+  };
+  const table = (title, ideas) =>
+    ideas.length
+      ? `<h3>${title}</h3><div class="table-wrap"><table class="track-ideas">
+          <thead><tr><th scope="col">Idea</th><th scope="col" class="num">So far</th>${horizons.map((h) => `<th scope="col" class="num">${h} months</th>`).join("")}</tr></thead>
+          <tbody>${ideas.map(row).join("")}</tbody></table></div>`
+      : "";
+  return `<details ${plan.id === latest ? "open" : ""}><summary>Plan recorded ${esc(fmtDate(plan.opened))}<span>${plural(plan.ideas.filter((i) => i.taken).length, "idea")} taken</span></summary><div>
+    ${table("Ideas you took", plan.ideas.filter((i) => i.taken))}
+    ${table("Ideas left out", plan.ideas.filter((i) => !i.taken))}
+    <p><a href="#plan/${esc(plan.id)}">Open the plan</a></p></div></details>`;
+}
+
+function renderTrack() {
+  const t = S.track;
+  const result = t.result;
+  const intro = `<div class="lead"><div class="lead-text"><h1>Track record</h1>
+    <p>What came of past plans. Claude reads this before it researches again; the optimizer never does.</p></div></div>`;
+  if (ui.tracking && !result) return `<div class="sheet">${intro}<p class="stage" role="status">Measuring with today's prices</p></div>`;
+  const failed = ui.trackError
+    ? `<div class="notice" role="alert"><strong>Not up to date.</strong> ${esc(ui.trackError)} <div class="actions"><button class="button button--small" data-action="track-refresh">Try again</button></div></div>`
+    : "";
+  if (!result) {
+    return `<div class="sheet">${intro}${failed || '<p class="empty"><strong>Nothing to measure yet</strong>Once you record a plan, its ideas and your portfolio are followed here.</p>'}</div>`;
+  }
+  const paths = result.paths
+    .map(
+      (p) => `<tr><th scope="row">${esc(p.label)}</th><td class="num">${signedPct(p.return)}</td>
+        <td class="num">${pct(Math.abs(p.drawdown))}</td><td class="num">${p.volatility == null ? '<span class="muted">too early</span>' : pct(p.volatility)}</td></tr>`
+    )
+    .join("");
+  return `<div class="work"><div class="sheet">${intro}${failed}
+    <h2>Were the decisions worth it?</h2>
+    ${paths
+      ? `<p class="section-note">Return since ${esc(fmtDate(result.since))}, all from the same holdings, to ${esc(fmtDate(result.as_of))}.</p>
+        <div class="table-wrap"><table><thead><tr><th scope="col">Portfolio</th><th scope="col" class="num">Return</th><th scope="col" class="num">Largest drawdown</th><th scope="col" class="num">Volatility</th></tr></thead><tbody>${paths}</tbody></table></div>`
+      : `<p class="section-note">Not available: the recorded orders do not add up to your holdings file, or a price is missing.</p>`}
+    <h2>How the ideas did</h2>
+    <p class="section-note">The return of each idea's ETFs since its plan was recorded, and below it the difference from a broad fund of the same asset class. The 3, 6 and 12 month figures are written once and stay.</p>
+    <div class="track-plans">${t.plans.map((p) => trackIdeas(p, t.horizons, t.latest)).join("")}</div>
+  </div>
+  <aside class="shoulder" aria-label="Notes">
+    <section class="note"><h2>Read it slowly</h2><p>Over months, luck outweighs skill. Differences of a few percent say little before several plans have run for a year or more.</p></section>
+    <section class="note"><h2>What is counted</h2><p>Dividends and the trading spread are in. Taxes and money you add or withdraw are left out. Trades are priced at that day's close, not at your fill.</p></section>
+    <section class="note"><h2>Compared with</h2><p>Stocks with VT, bonds with BND, real estate with VNQ, commodities with DBC, cash with BIL.</p></section>
+    ${result.missing.length ? `<section class="note"><h2>No prices</h2><p>${esc(result.missing.join(", "))}.</p></section>` : ""}
+    <section class="note"><h2>Updated</h2><p>${esc(fmtDate(result.computed_at))}${ui.tracking ? ", updating now" : ""}.</p></section>
+  </aside></div>`;
+}
+
+async function refreshTrack() {
+  if (ui.tracking) return;
+  ui.tracking = true;
+  ui.trackError = "";
+  if (ui.view === "track") render();
+  try {
+    S.track = (await api("POST", "/api/track/refresh")).track;
+  } catch (error) {
+    ui.trackError = error.message;
+  }
+  ui.tracking = false;
+  if (route().view === "track") render();
 }
 
 /* Skill picker: chosen skills as tags, a search over the installed ones. */
@@ -1119,9 +1257,10 @@ function ideaCard(idea) {
   const sources = idea.sources
     .map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a></li>`)
     .join("");
-  const evidence = idea.risks || sources
+  const evidence = idea.risks || idea.invalidation || sources
     ? `<details class="idea-edit idea-evidence"><summary>Risks and sources${idea.confidence ? `<span>${esc(idea.confidence)} confidence</span>` : ""}</summary><div>
         ${idea.risks ? `<p><strong>What would make it wrong.</strong> ${esc(idea.risks)}</p>` : ""}
+        ${idea.invalidation ? `<p><strong>Drop it if.</strong> ${esc(idea.invalidation)}</p>` : ""}
         ${sources ? `<ul class="sources">${sources}</ul>` : ""}</div></details>`
     : "";
   return `<li class="idea idea--${idea.status}">
@@ -1520,7 +1659,7 @@ function stepAllocation() {
     </section>
     ${detail ? `<h2>Allocation</h2>${session.verdict === "hold" ? holdAllocation(result, plan.parameters) : sessionAllocation(result)}` : ""}
     ${detail ? sleevesTable(result.allocation.sleeves, true) : ""}
-    ${detail ? `${portfolioSection(result)}${riskSection(result)}${backtestSection(result)}` : ""}
+    ${detail ? `${portfolioSection(result)}${companiesSection((plan.allocation || {}).companies)}${riskSection(result)}${backtestSection(result, (plan.allocation || {}).luck)}` : ""}
     ${etfsBlock(build)}
     ${holdingsNotes(build)}
     <h2>What Claude tried</h2>
@@ -1540,7 +1679,8 @@ function stepOrders() {
     const entry = [...S.history].reverse().find((h) => h.plan === plan.id);
     return `<div class="lead"><div class="lead-text"><h1>Recorded</h1>
       <p>This plan was recorded on ${esc(fmtDate(plan.recorded))}${entry ? `: ${plural(entry.placed.length, "order")} placed, ${moneyWhole.format(entry.traded_value)} traded` : ""}. Your holdings file is updated.</p></div></div>
-      <div class="actions"><button class="button button--primary" data-action="plan-new">Start a new plan</button><a class="button" href="#history">See the history</a></div>`;
+      <div class="actions"><button class="button button--primary" data-action="plan-new">Start a new plan</button><a class="button" href="#history">See the history</a></div>
+      ${reopenBlock(plan.id)}`;
   }
   if (!S.session || S.session.plan !== plan.id) {
     return `<div class="lead"><div class="lead-text"><h1>No order list</h1><p>The order list was discarded. Run Claude's setup again from the allocation.</p></div></div>
@@ -1720,7 +1860,7 @@ function readParamsForm(form) {
 
 function route() {
   const [section, id, step] = location.hash.slice(1).split("/");
-  if (section === "history" || section === "session") return { view: section };
+  if (section === "history" || section === "session" || section === "track") return { view: section };
   if (section === "plan" && id) return { view: "plan", plan: id, step: step || null };
   return { view: "plans" };
 }
@@ -1729,7 +1869,7 @@ function render() {
   const r = route();
   ui.view = r.view;
   document.querySelectorAll(".nav a").forEach((link) => {
-    const current = link.dataset.view === (r.view === "history" ? "history" : "plans");
+    const current = link.dataset.view === (["history", "track"].includes(r.view) ? r.view : "plans");
     if (current) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
@@ -1740,6 +1880,9 @@ function render() {
   if (r.view === "history") {
     view.innerHTML = renderHistory();
     document.title = "History · Polena";
+  } else if (r.view === "track") {
+    view.innerHTML = renderTrack();
+    document.title = "Track record · Polena";
   } else if (r.view === "session") {
     view.innerHTML = renderLegacySession();
     document.title = "Order list · Polena";
@@ -1786,6 +1929,7 @@ async function setView() {
   ui.confirmDiscard = false;
   ui.sessionError = "";
   render();
+  if (r.view === "track" && S.track.stale) refreshTrack();
   $("#work").focus({ preventScroll: true });
   window.scrollTo({ top: 0 });
 }
@@ -1897,6 +2041,25 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   const action = button.dataset.action;
 
+  if (action === "track-refresh") {
+    refreshTrack();
+    return;
+  }
+  if (action === "plan-reopen") {
+    button.disabled = true;
+    const id = button.dataset.plan;
+    try {
+      S = await api("POST", `/api/plans/${id}/reopen`);
+    } catch (error) {
+      toast(`The plan was not reopened. ${error.message}`);
+      button.disabled = false;
+      return;
+    }
+    go(`#plan/${id}/allocation`);
+    watch();
+    toast("Reopened. Polena runs Claude's setup on your holdings as they are now.");
+    return;
+  }
   if (action === "plan-new" || action === "plan-reuse") {
     button.disabled = true;
     try {
@@ -1955,10 +2118,11 @@ document.addEventListener("click", async (event) => {
     button.disabled = true;
     const placed = S.session.orders.filter((o) => o.placed).length;
     const fromPlan = Boolean(S.session.plan);
+    const keep = Boolean(button.dataset.keep);
     ui.newStop = true;
     ui.sessionError = "";
     try {
-      S = await api("POST", "/api/session/record");
+      S = await api("POST", "/api/session/record", { keep_rest: keep });
     } catch (error) {
       ui.newStop = false;
       ui.sessionError = `The session was not recorded. ${error.message}`;
@@ -1969,7 +2133,9 @@ document.addEventListener("click", async (event) => {
     else go("#history");
     window.scrollTo({ top: 0, behavior: "smooth" });
     toast(
-      placed
+      keep
+        ? `Recorded ${plural(placed, "order")}; holdings updated. ${plural(S.session.orders.length, "order")} still open.`
+        : placed
         ? `Recorded. Holdings updated with ${plural(placed, "order")}; next stop ${fmtDate(S.schedule.next_due)}.`
         : `Recorded with no trades; next stop ${fmtDate(S.schedule.next_due)}.`
     );

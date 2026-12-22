@@ -23,11 +23,16 @@ Polena's MCP server `polena` gives you:
 - `fund_facts(tickers)`: fee, size, daily trading, history, volatility,
   one-year return, a score and flags for each ETF, and every pair among
   them and the owner's holdings that moves almost alike (correlation above
-  0.85).
+  0.85), and in `shared_companies` every pair that owns the same companies:
+  `overlap` is the part of both funds in the same companies at the same
+  weight; with `at_least` true only the largest holdings are known, so the
+  real overlap is higher.
 - `optimize(setup)`: one trial. The setup is the ETFs (each under an idea
   id, with its asset class), the objective, the estimates, and any limit
   you tighten. It returns the weights per ETF, idea and asset class, each
-  one's share of the portfolio's risk, concentration, the limits that bind,
+  one's share of the portfolio's risk, concentration, `largest_companies`
+  (the companies the portfolio owns most of through all its funds), the
+  limits that bind,
   the optimizer's in-sample estimates, metrics for the current and the
   proposed portfolio, trades and costs as shares of the portfolio, and the
   walk-forward backtest when you set `backtest: true`. Give every trial a
@@ -130,6 +135,10 @@ checking funds.
    - **Concentration**: largest position, top three, effective number of
      positions, and above all `risk_share`: one ETF or one idea carrying
      most of the risk is concentration even when weights look spread.
+   - **Companies held twice**: `largest_companies` adds up each company
+     across funds. A tilt that mostly buys more of what the core already
+     holds is a bigger bet than its weight says; prefer an ETF with less
+     overlap, or raise a concern when the idea itself is the overlap.
    - **What binds**: an idea at its maximum or minimum, a class at the
      edge of its band, ETFs at the cap. A binding owner limit is a reason
      to tighten something else, to add or swap ETFs, or to ask the owner.
@@ -164,6 +173,15 @@ checking funds.
 8. Before settling, run your best setup once with `backtest: true`, and
    the runner-up too when they are close. A strategy that does not beat
    the naive mix out of sample earns its complexity only by lower risk.
+   Read `lead_over_naive` with it: `sharpe_range_95` is how far the lead over
+   the naive mix could move by chance, and `chance_real` the chance that it
+   is more than the luck of the best of the `tries` setups tried so far.
+   Every setup you try raises that bar, so try setups for a reason, not to
+   search for the best figure. When the range includes zero, which is usual
+   with a few years of data, do not claim the setup beats the naive mix, and
+   do not choose between setups by their backtest: choose the one with less
+   concentration, lower turnover and a better reason. The optimizer still
+   sets the weights; never answer with the naive mix because of this.
 9. Write `build.md` in the working directory: what you tried, in a short
    table (trial, what changed, Sharpe, volatility, largest risk share), why
    you settled where you did, and what the owner should know. Then reply

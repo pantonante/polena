@@ -129,6 +129,12 @@ class FakeMarket:
             data[ticker] = 100 * np.exp(np.cumsum(rng.normal(drift, 0.01, days)))
         return pd.DataFrame(data, index=index)
 
+    def holdings(self, ticker):
+        return {
+            "EQ1": [("Apex Inc", 0.10), ("Birch Corp", 0.05)],
+            "EQ2": [("Apex Inc. Class A", 0.20), ("Cedar Ltd", 0.10)],
+        }.get(ticker, [])
+
     def info(self, ticker):
         self.info_calls.append(ticker)
         return {

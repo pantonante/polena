@@ -58,6 +58,8 @@ from robo_advisor.research.agent import (
     run_claude,
 )
 from robo_advisor.research.themes import all_tickers
+from robo_advisor.research.lookthrough import Inside
+from robo_advisor.web import track as records
 from robo_advisor.web.build import (
     DECISIONS,
     LIMIT_KEYS,
@@ -285,6 +287,7 @@ def parse_ideas(output: dict[str, Any], previous: list[dict[str, Any]]) -> list[
             "thesis": _text(item.get("thesis"), 1200),
             "hints": _tickers(item.get("tickers")),
             "risks": _text(item.get("risks"), 1200),
+            "invalidation": _text(item.get("invalidation"), 400),
             "confidence": item.get("confidence") if item.get("confidence") in CONFIDENCE else None,
             "sources": _sources(item.get("sources")),
             "status": "proposed",
@@ -387,7 +390,8 @@ def signals_brief(signals: dict[str, Any]) -> dict[str, Any]:
 
 
 def research_context(
-    plan: dict[str, Any], signals: dict[str, Any], held: list[str], options: dict[str, Any], revise: bool
+    plan: dict[str, Any], signals: dict[str, Any], held: list[str], options: dict[str, Any], revise: bool,
+    track_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """What the ideas skill is told. Holdings go as tickers only, without amounts."""
     context = {
@@ -400,6 +404,7 @@ def research_context(
             {"key": t.key, "name": t.name, "asset_class": t.asset_class, "etfs": list(t.etfs)} for t in THEMES
         ],
         "skills": options["skills"],
+        "track_record": track_record,
         "previous": None,
     }
     if revise:
@@ -428,6 +433,9 @@ def add_plan_routes(
     evaluate: Callable[[dict[str, Any], dict[str, str], Path, dict[Any, Any]], dict[str, Any]],
     snapshot: Callable[[str | None], dict[str, Any]],
     base_url: str,
+    inside: Inside,
+    track_path: Path,
+    refresh_track: Callable[[], None],
 ) -> tuple[Callable[[str | None], dict[str, Any] | None], Callable[[], dict[str, Any]]]:
     """Register the plan API on ``app``.
 
@@ -446,6 +454,9 @@ def add_plan_routes(
             warnings and risk shares, without touching the session.
         snapshot: The app's full state for a plan, for responses.
         base_url: Where this app listens, for Claude to reach its tools.
+        inside: What ETFs hold inside.
+        track_path: The track record of past plans.
+        refresh_track: Brings the track record up to date.
 
     Returns:
         Functions giving the state of one plan and of the Claude runner.
@@ -564,7 +575,7 @@ def add_plan_routes(
                 change(plan)
                 plans.save(plan)
 
-        return BuildRun(plan_id, folder, load, update, evaluate, market_factory, fund_info, held_tickers())
+        return BuildRun(plan_id, folder, load, update, evaluate, market_factory, fund_info, held_tickers(), inside.get)
 
     def finish_build(plan_id: str, output: dict[str, Any], run: BuildRun) -> None:
         """Check Claude's setup against the limits, keep its account, and run it as the allocation."""
@@ -608,10 +619,16 @@ def add_plan_routes(
             market = market_factory()
             if kind == "research":
                 signals = signals_for(market)
+                job["stage"] = "Measuring how past ideas did"
+                try:
+                    refresh_track()
+                except Exception:  # the last measurement will do
+                    pass
                 with lock:
                     plan = plans.load(plan_id)
                     revise = bool(plan["ideas"]) and options.get("revise", False)
-                    context = research_context(plan, signals, held_tickers(), options, revise)
+                    past = records.for_claude(records.load(track_path))
+                    context = research_context(plan, signals, held_tickers(), options, revise, past)
             else:
                 job["stage"] = "Reading your holdings"
                 holdings = holdings_brief(store.load_portfolio(), market)
@@ -636,6 +653,9 @@ def add_plan_routes(
                     plan["ideas"] = parse_ideas(output, plan["ideas"] if revise else [])
                     plan["summary"] = _text(output.get("summary"), 4000)
                     plans.save(plan)
+                    past = records.load(track_path)
+                    if records.apply_checks(past, output.get("checks"), datetime.now().date().isoformat()):
+                        records.save(track_path, past)
             else:
                 job["stage"] = "Running Claude's setup with the backtest"
                 finish_build(plan_id, output, live["build"])
@@ -764,6 +784,23 @@ def add_plan_routes(
             plans.save(plan)
         return snapshot(plan_id)
 
+    def rerun(plan: dict[str, Any]) -> None:
+        """Run Claude's last good setup again on the current holdings; called with the lock held."""
+        # A build that failed has no setup; the one before it still stands.
+        build = next((b for b in (plan["build"], plan["build_previous"]) if b and b.get("setup")), None)
+        if build is None:
+            raise HTTPException(status_code=409, detail="Claude has not built an allocation for this plan yet.")
+        try:
+            setup = check_setup(build["setup"], plan, backtest=True)
+            run_final(plan, setup.settings, setup, None)
+        except SetupError as error:
+            raise HTTPException(
+                status_code=422,
+                detail="Claude's setup no longer keeps your limits: " + " ".join(error.problems) + " Build again.",
+            ) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
     @app.post("/api/plans/{plan_id}/build/run", status_code=202)
     def post_final(plan_id: str) -> dict[str, Any]:
         """Run Claude's last good setup again, for example after the engine failed or a session was discarded."""
@@ -772,21 +809,36 @@ def add_plan_routes(
                 raise HTTPException(status_code=409, detail="Claude is working on this plan. Wait for it or stop it.")
             plan = plans.load(plan_id)
             if plan["step"] == "done":
-                raise HTTPException(status_code=409, detail="This plan was recorded. Start a new plan.")
-            # A build that failed has no setup; the one before it still stands.
-            build = next((b for b in (plan["build"], plan["build_previous"]) if b and b.get("setup")), None)
-            if build is None:
-                raise HTTPException(status_code=409, detail="Claude has not built an allocation for this plan yet.")
+                raise HTTPException(status_code=409, detail="This plan was recorded. Reopen it first.")
+            rerun(plan)
+        return snapshot(plan_id)
+
+    @app.post("/api/plans/{plan_id}/reopen", status_code=202)
+    def reopen(plan_id: str) -> dict[str, Any]:
+        """Open a recorded plan again, to finish trading it.
+
+        What was recorded stays recorded: the holdings already include it. Claude's
+        setup runs again on the holdings as they are now, so the new orders are only
+        what is left to do, at today's prices.
+        """
+        with lock:
+            if job["status"] == "running" and job["plan"] == plan_id:
+                raise HTTPException(status_code=409, detail="Claude is working on this plan. Wait for it or stop it.")
+            plan = plans.load(plan_id)
+            if plan["step"] != "done":
+                raise HTTPException(status_code=409, detail="This plan is still open.")
+            session = store.load_state()["session"]
+            if session:
+                raise HTTPException(status_code=409, detail="Another order list is open. Record or discard it first.")
+            plan["recorded_parts"] = [*plan.get("recorded_parts", []), plan.get("recorded")]
+            plan["recorded"] = None
+            plan["step"] = "allocation"
+            plan["allocation"] = None  # it was of the holdings before the trades
+            plans.save(plan)
             try:
-                setup = check_setup(build["setup"], plan, backtest=True)
-                run_final(plan, setup.settings, setup, None)
-            except SetupError as error:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Claude's setup no longer keeps your limits: " + " ".join(error.problems) + " Build again.",
-                ) from error
-            except RuntimeError as error:
-                raise HTTPException(status_code=409, detail=str(error)) from error
+                rerun(plan)
+            except HTTPException:
+                pass  # the plan is open either way; the Allocation step offers to run the setup
         return snapshot(plan_id)
 
     @app.post("/mcp/{token}")
